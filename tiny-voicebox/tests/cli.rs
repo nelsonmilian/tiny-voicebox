@@ -1,0 +1,110 @@
+use std::path::PathBuf;
+use std::process::Command;
+
+fn bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_tiny-voicebox"))
+}
+
+fn dist_dir(sub: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("dist")
+        .join(sub)
+}
+
+#[test]
+fn skill_prints_and_installs() {
+    let out = Command::new(bin())
+        .arg("skill")
+        .output()
+        .expect("run tiny-voicebox skill");
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("name: tiny-voicebox"));
+    assert!(stdout.contains("tiny-voicebox --play"));
+
+    let tmp =
+        std::env::temp_dir().join(format!("tiny-voicebox-skill-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let inst = Command::new(bin())
+        .args(["skill", "--install", "--dir"])
+        .arg(&tmp)
+        .output()
+        .expect("run tiny-voicebox skill --install");
+    assert!(inst.status.success());
+    let installed = tmp.join("tiny-voicebox").join("SKILL.md");
+    assert!(installed.is_file());
+    let content = std::fs::read_to_string(&installed).unwrap();
+    assert!(content.contains("name: tiny-voicebox"));
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn list_shows_nano_and_pico_voices() {
+    for (size, folder) in [("nano", "kitten-nano"), ("pico", "kitten-pico")] {
+        let dir = dist_dir(folder);
+        if !dir.join("config.json").is_file() {
+            continue;
+        }
+        let out = Command::new(bin())
+            .args(["--offline", "--size", size, "--model-dir"])
+            .arg(&dir)
+            .arg("--list")
+            .output()
+            .expect("run tiny-voicebox --list");
+        assert!(out.status.success());
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("eleanor"));
+        assert!(stdout.contains("sofia"));
+    }
+}
+
+fn assert_valid_wav(path: &std::path::Path) {
+    let bytes = std::fs::read(path).expect("read generated wav");
+    assert!(bytes.len() > 44 + 4800, "WAV too small: {} bytes", bytes.len());
+    assert_eq!(&bytes[0..4], b"RIFF");
+    assert_eq!(&bytes[8..12], b"WAVE");
+    let sr = u32::from_le_bytes(bytes[24..28].try_into().unwrap());
+    assert_eq!(sr, 24_000);
+    let samples: Vec<i16> = bytes[44..]
+        .chunks_exact(2)
+        .map(|c| i16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    let peak = samples.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+    assert!(peak > 1000, "Audio appears silent (peak={peak})");
+}
+
+#[test]
+fn synthesize_nano_and_pico_en_es() {
+    for (size, folder) in [("nano", "kitten-nano"), ("pico", "kitten-pico")] {
+        let model = dist_dir(folder);
+        if !model.join("config.json").is_file() {
+            continue;
+        }
+        for (lg, voice, text) in [
+            ("en", "eleanor", "Hello from Tiny Voicebox running offline in Rust."),
+            ("es", "sofia", "Hola, buenos días desde Tiny Voicebox."),
+        ] {
+            let wav = std::env::temp_dir().join(format!(
+                "tiny-voicebox-{size}-{lg}-{}.wav",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_file(&wav);
+            let out = Command::new(bin())
+                .args(["--offline", "--size", size, "--model-dir"])
+                .arg(&model)
+                .args(["-v", voice, "-l", lg, "-q", text, "-o"])
+                .arg(&wav)
+                .output()
+                .expect("run tiny-voicebox synthesis");
+            assert!(
+                out.status.success(),
+                "{size}/{lg} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_valid_wav(&wav);
+            let _ = std::fs::remove_file(&wav);
+        }
+    }
+}

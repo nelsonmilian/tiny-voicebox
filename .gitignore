@@ -1,0 +1,5 @@
+/tiny-voicebox/target/
+/dist/
+/*.wav
+/*.mp3
+/.DS_Store

@@ -1,0 +1,22 @@
+[package]
+name = "tiny-voicebox"
+version = "0.2.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Tiny, ultra-low-RAM offline English & Spanish TTS CLI in Rust powered by Kitten-TTS 2 (Nano 17M / Pico 7.2M)"
+
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4.5", features = ["derive", "env"] }
+hmac-sha256 = "1.1"
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-native"] }
+regex = "1.11"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+unicode-normalization = "0.1"
+ureq = { version = "3", default-features = false, features = ["native-tls"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

@@ -1,28 +1,21 @@
-//! Libra-TTS (0.3B, Apache 2.0, `Ekam/Libra-TTS`) Apple Silicon Metal backend in pure Rust
-//! powered by Hugging Face `candle` (`candle-core` + `candle-nn` with `metal`).
+//! Libra-TTS (0.3B, Apache 2.0, `Ekam/Libra-TTS`) GPU backend in pure Rust
+//! powered by Hugging Face `candle` (`candle-core` + `candle-nn` with Apple Metal or NVIDIA CUDA).
 //!
-//! Supports both INT8 block-quantized `Q8_0` (`model.q8_0.gguf`, ~325 MB, default — uses Metal's
-//! dedicated `kernel_mul_mv_q8_0_f32` GEMV kernel for fast autoregressive decoding) and BF16
+//! Supports both INT8 block-quantized `Q8_0` (`model.q8_0.gguf`, ~325 MB, default — uses native
+//! Metal/CUDA quantized GEMV/GEMM kernels for fast autoregressive decoding) and BF16
 //! (`model.safetensors`, 614 MB), paired with `codec.safetensors` (373 MB F32 head / F16 body).
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
-use candle_core::backend::BackendStorage;
 use candle_core::quantized::{gguf_file, GgmlDType, QMatMul, QTensor};
-use candle_core::{
-    CpuStorage, CustomOp1, CustomOp2, CustomOp3, DType, Device, IndexOp, InplaceOp3, Layout,
-    MetalStorage, Module, Shape, Tensor,
-};
-use candle_metal_kernels::metal::{ComputeCommandEncoder, ComputePipeline};
-use candle_nn::ops::{layer_norm, rms_norm, sdpa};
+use candle_core::{DType, Device, IndexOp, Module, Tensor};
+use candle_nn::ops::{layer_norm, rms_norm};
 use candle_nn::rotary_emb::rope;
-use objc2_metal::MTLSize;
 
 use crate::libra::{
     build_prompt, end_run_on, gumbel_noise_groups, language_runs, sample_first_code,
@@ -37,6 +30,157 @@ const CODEC_CHUNK: usize = 24;
 pub enum LibraQuant {
     Q8,
     Bf16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LibraGpuBackend {
+    #[cfg(target_os = "macos")]
+    Metal,
+    #[cfg(feature = "cuda")]
+    Cuda { device_id: usize },
+}
+
+impl LibraGpuBackend {
+    pub fn label(&self) -> &'static str {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::Metal => "metal",
+            #[cfg(feature = "cuda")]
+            Self::Cuda { .. } => "cuda",
+        }
+    }
+}
+
+#[derive(Clone)]
+enum FusedKernels {
+    #[cfg(target_os = "macos")]
+    Metal(crate::libra_metal_kernels::MetalKernels),
+    #[cfg(feature = "cuda")]
+    Cuda(crate::libra_cuda_kernels::CudaKernels),
+}
+
+impl FusedKernels {
+    fn compile(dev: &Device) -> Result<Self> {
+        #[cfg(target_os = "macos")]
+        if dev.is_metal() {
+            return Ok(Self::Metal(crate::libra_metal_kernels::MetalKernels::compile(dev)?));
+        }
+        #[cfg(feature = "cuda")]
+        if dev.is_cuda() {
+            return Ok(Self::Cuda(crate::libra_cuda_kernels::CudaKernels::compile(dev)?));
+        }
+        bail!("Unsupported GPU device for Libra fused kernels: {dev:?}")
+    }
+
+    fn snake_f16(&self, x: &Tensor, a: &Tensor, ib: &Tensor) -> Result<Tensor> {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::Metal(k) => k.snake_f16(x, a, ib),
+            #[cfg(feature = "cuda")]
+            Self::Cuda(k) => k.snake_f16(x, a, ib),
+        }
+    }
+
+    fn add_bias_f16(&self, x: &Tensor, b: &Tensor) -> Result<Tensor> {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::Metal(k) => k.add_bias_f16(x, b),
+            #[cfg(feature = "cuda")]
+            Self::Cuda(k) => k.add_bias_f16(x, b),
+        }
+    }
+
+    fn add_bias_res_f16(&self, x: &Tensor, b: &Tensor, res: &Tensor) -> Result<Tensor> {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::Metal(k) => k.add_bias_res_f16(x, b, res),
+            #[cfg(feature = "cuda")]
+            Self::Cuda(k) => k.add_bias_res_f16(x, b, res),
+        }
+    }
+
+    fn im2col_k7_f16(&self, xp: &Tensor, t_len: usize, dilation: usize) -> Result<Tensor> {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::Metal(k) => k.im2col_k7_f16(xp, t_len, dilation),
+            #[cfg(feature = "cuda")]
+            Self::Cuda(k) => k.im2col_k7_f16(xp, t_len, dilation),
+        }
+    }
+
+    fn silu_mul_f32(&self, g: &Tensor, u: &Tensor) -> Result<Tensor> {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::Metal(k) => k.silu_mul_f32(g, u),
+            #[cfg(feature = "cuda")]
+            Self::Cuda(k) => k.silu_mul_f32(g, u),
+        }
+    }
+
+    fn rmsnorm_rope_128_f32(
+        &self,
+        x: &Tensor,
+        w: &Tensor,
+        cs_row: &Tensor,
+        n_heads: usize,
+        eps: f32,
+    ) -> Result<Tensor> {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::Metal(k) => k.rmsnorm_rope_128_f32(x, w, cs_row, n_heads, eps),
+            #[cfg(feature = "cuda")]
+            Self::Cuda(k) => k.rmsnorm_rope_128_f32(x, w, cs_row, n_heads, eps),
+        }
+    }
+
+    fn topk_gumbel_f32_inplace(
+        &self,
+        dst_slot: &Tensor,
+        logits: &Tensor,
+        noise: &Tensor,
+        top_k: usize,
+        inv_t: f32,
+    ) -> Result<()> {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::Metal(k) => k.topk_gumbel_f32_inplace(dst_slot, logits, noise, top_k, inv_t),
+            #[cfg(feature = "cuda")]
+            Self::Cuda(k) => k.topk_gumbel_f32_inplace(dst_slot, logits, noise, top_k, inv_t),
+        }
+    }
+
+    #[cfg(test)]
+    fn topk_gumbel_f32(
+        &self,
+        logits: &Tensor,
+        noise: &Tensor,
+        top_k: usize,
+        inv_t: f32,
+    ) -> Result<Tensor> {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::Metal(k) => k.topk_gumbel_f32(logits, noise, top_k, inv_t),
+            #[cfg(feature = "cuda")]
+            Self::Cuda(k) => k.topk_gumbel_f32(logits, noise, top_k, inv_t),
+        }
+    }
+
+    fn sdpa(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        mask: Option<&Tensor>,
+        do_causal: bool,
+        scale: f32,
+    ) -> Result<Tensor> {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::Metal(ker) => ker.sdpa(q, k, v, mask, do_causal, scale),
+            #[cfg(feature = "cuda")]
+            Self::Cuda(ker) => ker.sdpa(q, k, v, mask, do_causal, scale),
+        }
+    }
 }
 
 fn get_t<'a>(w: &'a HashMap<String, Tensor>, key: &str) -> Result<&'a Tensor> {
@@ -64,7 +208,7 @@ fn quantize_tensor_f32(t: &Tensor) -> Result<QTensor> {
 /// Quantize `dir/model.safetensors` (BF16, ~614 MB) to `dir/model.q8_0.gguf` (INT8 `Q8_0`, ~325 MB).
 ///
 /// Pre-fuses QKV (`q.V`/`k.V`/`v.V` -> `qkv.V`) and Gate/Up (`gate.V`/`up.V` -> `gu.V`) low-rank
-/// projections and pre-transposes factorized embedding `B` matrices (`*.B` -> `*.BT`) so Metal
+/// projections and pre-transposes factorized embedding `B` matrices (`*.B` -> `*.BT`) so Metal/CUDA
 /// loads directly into `QMatMul` with zero runtime transposition or concatenation.
 pub fn quantize_libra_to_q8(dir: &Path, remove_bf16: bool, quiet: bool) -> Result<PathBuf> {
     let src_path = dir.join("model.safetensors");
@@ -236,7 +380,7 @@ impl GgufStore {
         Ok(info.shape.dim(dim)?)
     }
 
-    /// Load a 1D or small F32 tensor directly onto Metal via CPU read (avoids GPU blit sync).
+    /// Load a 1D or small F32 tensor directly onto GPU via CPU read.
     fn tensor_f32(&mut self, key: &str) -> Result<Tensor> {
         let qt = self
             .content
@@ -245,7 +389,7 @@ impl GgufStore {
         Ok(qt.dequantize(&self.dev)?.contiguous()?)
     }
 
-    /// Load a 2D weight matrix as `QMatMul` (`Q8_0` stays quantized on Metal; `F32` loads via CPU).
+    /// Load a 2D weight matrix as `QMatMul` (`Q8_0` stays quantized on GPU; `F32` loads via CPU).
     fn qmatmul(&mut self, key: &str) -> Result<QMatMul> {
         let dtype = self
             .content
@@ -473,7 +617,7 @@ struct Stack {
     norm: Tensor,
     cos_table: Tensor,
     sin_table: Tensor,
-    cos_sin_table: Option<Tensor>, // [max_pos, head_dim] F32 for fused rmsnorm_rope_f32
+    cos_sin_table: Option<Tensor>, // [max_pos, head_dim] F32 for fused rmsnorm_rope_128_f32
 }
 
 fn precompute_rope_tables(
@@ -711,7 +855,7 @@ impl Stack {
         mut x: Tensor,
         offset: usize,
         caches: &[(Tensor, Tensor)],
-        kernels: Option<&FusedKernels>,
+        kernels: &FusedKernels,
     ) -> Result<Tensor> {
         let t_len = x.dim(0)?;
         let cos = self.cos_table.narrow(0, offset, t_len)?;
@@ -726,8 +870,6 @@ impl Stack {
         };
         let do_causal = t_len > 1;
         let kv_len = offset + t_len;
-        let silu_mul = kernels.map(|k| &k.silu_mul_f32);
-        let rmsnorm_rope = kernels.map(|k| &k.rmsnorm_rope_128_f32);
 
         for (layer_idx, l) in self.layers.iter().enumerate() {
             let h = rms_norm(&x, &l.ln1, self.eps)?;
@@ -786,25 +928,21 @@ impl Stack {
             };
 
             let (q, k, v) = if t_len == 1 {
-                if let (Some(pipe), Some(cs_row)) = (rmsnorm_rope, cos_sin_row.as_ref()) {
+                if let Some(cs_row) = cos_sin_row.as_ref() {
                     if q_lin.dtype() == DType::F32 && self.hd == 128 {
-                        let q = q_lin.apply_op3_no_bwd(
+                        let q = kernels.rmsnorm_rope_128_f32(
+                            &q_lin,
                             &l.qn,
                             cs_row,
-                            &RmsNormRope128F32Op {
-                                pipeline: pipe.clone(),
-                                n_heads: self.n_heads,
-                                eps: self.eps,
-                            },
+                            self.n_heads,
+                            self.eps,
                         )?;
-                        let k = k_lin.apply_op3_no_bwd(
+                        let k = kernels.rmsnorm_rope_128_f32(
+                            &k_lin,
                             &l.kn,
                             cs_row,
-                            &RmsNormRope128F32Op {
-                                pipeline: pipe.clone(),
-                                n_heads: self.n_kv,
-                                eps: self.eps,
-                            },
+                            self.n_kv,
+                            self.eps,
                         )?;
                         let v = v_lin.reshape((1, self.n_kv, 1, self.hd))?;
                         (q, k, v)
@@ -859,7 +997,7 @@ impl Stack {
             let k_view = kc.narrow(2, 0, kv_len)?;
             let v_view = vc.narrow(2, 0, kv_len)?;
 
-            let a = sdpa(&q, &k_view, &v_view, None, do_causal, self.scale, 1.0)?;
+            let a = kernels.sdpa(&q, &k_view, &v_view, None, do_causal, self.scale)?;
             let a = if t_len == 1 {
                 a.reshape((1, self.n_heads * self.hd))?
             } else {
@@ -910,797 +1048,15 @@ impl Stack {
                 }
                 GateUpProj::Separate { gate, up } => (gate.forward(&h2)?, up.forward(&h2)?),
             };
-            let act = match silu_mul {
-                Some(pipe) if g.dtype() == DType::F32 => g.apply_op2_no_bwd(
-                    &u,
-                    &SiluMulF32Op {
-                        pipeline: pipe.clone(),
-                    },
-                )?,
-                _ => (g.silu()? * u)?,
+            let act = if g.dtype() == DType::F32 {
+                kernels.silu_mul_f32(&g, &u)?
+            } else {
+                (g.silu()? * u)?
             };
             let mlp = l.down.forward(&act)?;
             x = (x + mlp)?;
         }
         Ok(x)
-    }
-}
-
-// --------------------------------------------------------------------------- Custom Fused Metal Kernels (Codec + Transformer + Sampler)
-
-const LIBRA_FUSED_MSL: &str = r#"
-#include <metal_stdlib>
-using namespace metal;
-
-kernel void snake_f16(
-    device const half* x [[buffer(0)]],
-    device const float* a [[buffer(1)]],
-    device const float* ib [[buffer(2)]],
-    device half* y [[buffer(3)]],
-    constant uint& C [[buffer(4)]],
-    uint2 gid [[thread_position_in_grid]]
-) {
-    uint c = gid.x;
-    uint idx = gid.y * C + c;
-    float xf = float(x[idx]);
-    float s = sin(xf * a[c]);
-    y[idx] = half(xf + s * s * ib[c]);
-}
-
-kernel void add_bias_f16(
-    device const half* x [[buffer(0)]],
-    device const half* b [[buffer(1)]],
-    device half* y [[buffer(2)]],
-    constant uint& C [[buffer(3)]],
-    uint2 gid [[thread_position_in_grid]]
-) {
-    uint c = gid.x;
-    uint idx = gid.y * C + c;
-    y[idx] = x[idx] + b[c];
-}
-
-kernel void add_bias_res_f16(
-    device const half* x [[buffer(0)]],
-    device const half* b [[buffer(1)]],
-    device const half* res [[buffer(2)]],
-    device half* y [[buffer(3)]],
-    constant uint& C [[buffer(4)]],
-    uint2 gid [[thread_position_in_grid]]
-) {
-    uint c = gid.x;
-    uint idx = gid.y * C + c;
-    y[idx] = x[idx] + b[c] + res[idx];
-}
-
-kernel void im2col_k7_f16(
-    device const half* xp [[buffer(0)]],
-    device half* col [[buffer(1)]],
-    constant uint& C [[buffer(2)]],
-    constant uint& dil [[buffer(3)]],
-    uint2 gid [[thread_position_in_grid]]
-) {
-    uint c = gid.x;
-    uint t = gid.y;
-    uint dst_base = t * (7u * C) + c;
-    for (uint j = 0; j < 7u; ++j) {
-        col[dst_base + j * C] = xp[(t + j * dil) * C + c];
-    }
-}
-
-kernel void silu_mul_f32(
-    device const float* g [[buffer(0)]],
-    device const float* u [[buffer(1)]],
-    device float* y [[buffer(2)]],
-    uint tid [[thread_position_in_grid]]
-) {
-    float gv = g[tid];
-    y[tid] = (gv / (1.0f + exp(-gv))) * u[tid];
-}
-
-// Single-simdgroup-per-head fused RMSNorm + half-split RoPE for T=1, head_dim=128, F32.
-// Zero threadgroup barriers; replaces rms_norm + rope (2 kernels -> 1).
-kernel void rmsnorm_rope_128_f32(
-    device const float* x [[buffer(0)]],
-    device const float* w [[buffer(1)]],
-    device const float* cos_sin [[buffer(2)]],
-    device float* y [[buffer(3)]],
-    constant float& eps [[buffer(4)]],
-    uint head [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_simdgroup]]
-) {
-    uint base = head * 128u;
-    uint i0 = tid;
-    uint i1 = tid + 32u;
-    uint i2 = tid + 64u;
-    uint i3 = tid + 96u;
-
-    float x0 = x[base + i0];
-    float x1 = x[base + i1];
-    float x2 = x[base + i2];
-    float x3 = x[base + i3];
-
-    float ss = simd_sum(x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3);
-    float inv = rsqrt(ss * (1.0f / 128.0f) + eps);
-
-    float n0 = x0 * inv * w[i0];
-    float n1 = x1 * inv * w[i1];
-    float n2 = x2 * inv * w[i2];
-    float n3 = x3 * inv * w[i3];
-
-    float c0 = cos_sin[i0];
-    float s0 = cos_sin[64u + i0];
-    float c1 = cos_sin[i1];
-    float s1 = cos_sin[64u + i1];
-
-    y[base + i0] = n0 * c0 - n2 * s0;
-    y[base + i2] = n0 * s0 + n2 * c0;
-    y[base + i1] = n1 * c1 - n3 * s1;
-    y[base + i3] = n1 * s1 + n3 * c1;
-}
-
-// Single-dispatch exact top-k + Gumbel argmax on [vocab] F32 logits (vocab <= 4096).
-// 1 threadgroup of 256 threads (8 simdgroups x 32 lanes) -> replaces 12 kernels + 2 bitonic sorts!
-kernel void topk_gumbel_f32(
-    device const float* logits [[buffer(0)]],
-    device const float* noise [[buffer(1)]],
-    device uint* out_idx [[buffer(2)]],
-    constant uint& vocab [[buffer(3)]],
-    constant uint& top_k [[buffer(4)]],
-    constant float& inv_t [[buffer(5)]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint tiisg [[thread_index_in_simdgroup]],
-    uint sgitg [[simdgroup_index_in_threadgroup]]
-) {
-    float vals[16];
-    uint idxs[16];
-    uint count = 0u;
-    uint use_topk = (top_k > 0u && top_k < vocab) ? 1u : 0u;
-    uint iters = (use_topk != 0u) ? top_k : 1u;
-
-    for (uint i = tid; i < vocab; i += 256u) {
-        float v = logits[i] * inv_t;
-        if (use_topk == 0u) {
-            v += noise[i];
-        }
-        vals[count] = v;
-        idxs[count] = i;
-        count++;
-    }
-
-    threadgroup float sg_val[8];
-    threadgroup uint sg_idx[8];
-    threadgroup uint win_idx;
-
-    float best_score = -INFINITY;
-    uint best_code = 0u;
-
-    for (uint it = 0u; it < iters; ++it) {
-        float lv = -INFINITY;
-        uint li = 0xFFFFFFFFu;
-        for (uint j = 0u; j < count; ++j) {
-            if (vals[j] > lv) {
-                lv = vals[j];
-                li = idxs[j];
-            }
-        }
-        float sm = simd_max(lv);
-        uint cand_i = (lv == sm) ? li : 0xFFFFFFFFu;
-        uint best_sg_i = simd_min(cand_i);
-        if (tiisg == 0u) {
-            sg_val[sgitg] = sm;
-            sg_idx[sgitg] = best_sg_i;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        if (tid == 0u) {
-            float bv = -INFINITY;
-            uint bi = 0xFFFFFFFFu;
-            for (uint s = 0u; s < 8u; ++s) {
-                float sv = sg_val[s];
-                uint si = sg_idx[s];
-                if (sv > bv || (sv == bv && si < bi)) {
-                    bv = sv;
-                    bi = si;
-                }
-            }
-            win_idx = bi;
-            float sc = (use_topk != 0u) ? (bv + noise[bi]) : bv;
-            if (sc > best_score || (sc == best_score && bi < best_code)) {
-                best_score = sc;
-                best_code = bi;
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        uint w = win_idx;
-        for (uint j = 0u; j < count; ++j) {
-            if (idxs[j] == w) {
-                vals[j] = -INFINITY;
-            }
-        }
-    }
-
-    if (tid == 0u) {
-        out_idx[0] = best_code;
-    }
-}
-"#;
-
-#[derive(Clone)]
-struct FusedKernels {
-    snake_f16: Arc<ComputePipeline>,
-    add_bias_f16: Arc<ComputePipeline>,
-    add_bias_res_f16: Arc<ComputePipeline>,
-    im2col_k7_f16: Arc<ComputePipeline>,
-    silu_mul_f32: Arc<ComputePipeline>,
-    rmsnorm_rope_128_f32: Arc<ComputePipeline>,
-    topk_gumbel_f32: Arc<ComputePipeline>,
-}
-
-impl FusedKernels {
-    fn compile(dev: &Device) -> Result<Self> {
-        let mdev = dev.as_metal_device()?;
-        let lib = mdev
-            .device()
-            .new_library_with_source(LIBRA_FUSED_MSL, None)
-            .map_err(|e| anyhow!("Failed to compile fused Metal shaders: {e}"))?;
-        let make = |name: &str| -> Result<Arc<ComputePipeline>> {
-            let f = lib
-                .get_function(name, None)
-                .map_err(|e| anyhow!("Missing Metal function '{name}': {e}"))?;
-            let p = mdev
-                .device()
-                .new_compute_pipeline_state_with_function(&f)
-                .map_err(|e| anyhow!("Failed to build pipeline '{name}': {e}"))?;
-            Ok(Arc::new(p))
-        };
-        Ok(Self {
-            snake_f16: make("snake_f16")?,
-            add_bias_f16: make("add_bias_f16")?,
-            add_bias_res_f16: make("add_bias_res_f16")?,
-            im2col_k7_f16: make("im2col_k7_f16")?,
-            silu_mul_f32: make("silu_mul_f32")?,
-            rmsnorm_rope_128_f32: make("rmsnorm_rope_128_f32")?,
-            topk_gumbel_f32: make("topk_gumbel_f32")?,
-        })
-    }
-}
-
-struct RmsNormRope128F32Op {
-    pipeline: Arc<ComputePipeline>,
-    n_heads: usize,
-    eps: f32,
-}
-
-impl CustomOp3 for RmsNormRope128F32Op {
-    fn name(&self) -> &'static str {
-        "rmsnorm_rope_128_f32"
-    }
-
-    fn cpu_fwd(
-        &self,
-        _s1: &CpuStorage,
-        _l1: &Layout,
-        _s2: &CpuStorage,
-        _l2: &Layout,
-        _s3: &CpuStorage,
-        _l3: &Layout,
-    ) -> candle_core::Result<(CpuStorage, Shape)> {
-        candle_core::bail!("rmsnorm_rope_128_f32 is Metal-only")
-    }
-
-    fn metal_fwd(
-        &self,
-        x: &MetalStorage,
-        x_l: &Layout,
-        w: &MetalStorage,
-        w_l: &Layout,
-        cs: &MetalStorage,
-        cs_l: &Layout,
-    ) -> candle_core::Result<(MetalStorage, Shape)> {
-        if !x_l.is_contiguous() || !w_l.is_contiguous() || !cs_l.is_contiguous() {
-            candle_core::bail!("rmsnorm_rope_128_f32 requires contiguous inputs");
-        }
-        let el = self.n_heads * 128;
-        let out_shape = Shape::from_dims(&[1, self.n_heads, 1, 128]);
-        let device = x.device();
-        let output = device
-            .new_buffer_builder()
-            .with_size_for(el, DType::F32)
-            .with_label("rmsnorm_rope_128_f32")
-            .build()?;
-        let encoder = device.command_encoder()?;
-        let ce: &ComputeCommandEncoder = encoder.as_ref();
-        ce.set_compute_pipeline_state(&self.pipeline);
-        ce.set_input_buffer(
-            0,
-            Some(x.buffer()),
-            x_l.start_offset() * x.dtype().size_in_bytes(),
-        );
-        ce.set_input_buffer(
-            1,
-            Some(w.buffer()),
-            w_l.start_offset() * w.dtype().size_in_bytes(),
-        );
-        ce.set_input_buffer(
-            2,
-            Some(cs.buffer()),
-            cs_l.start_offset() * cs.dtype().size_in_bytes(),
-        );
-        ce.set_output_buffer(3, Some(&output), 0);
-        ce.set_bytes(4, &self.eps);
-        ce.dispatch_thread_groups(
-            MTLSize {
-                width: self.n_heads,
-                height: 1,
-                depth: 1,
-            },
-            MTLSize {
-                width: 32,
-                height: 1,
-                depth: 1,
-            },
-        );
-        Ok((MetalStorage::new(output, device.clone(), el, DType::F32), out_shape))
-    }
-}
-
-struct SiluMulF32Op {
-    pipeline: Arc<ComputePipeline>,
-}
-
-impl CustomOp2 for SiluMulF32Op {
-    fn name(&self) -> &'static str {
-        "silu_mul_f32"
-    }
-
-    fn cpu_fwd(
-        &self,
-        _s1: &CpuStorage,
-        _l1: &Layout,
-        _s2: &CpuStorage,
-        _l2: &Layout,
-    ) -> candle_core::Result<(CpuStorage, Shape)> {
-        candle_core::bail!("silu_mul_f32 is Metal-only")
-    }
-
-    fn metal_fwd(
-        &self,
-        g: &MetalStorage,
-        g_l: &Layout,
-        u: &MetalStorage,
-        u_l: &Layout,
-    ) -> candle_core::Result<(MetalStorage, Shape)> {
-        if !g_l.is_contiguous() || !u_l.is_contiguous() {
-            candle_core::bail!("silu_mul_f32 requires contiguous inputs");
-        }
-        let el = g_l.shape().elem_count();
-        let device = g.device();
-        let output = device
-            .new_buffer_builder()
-            .with_size_for(el, DType::F32)
-            .with_label("silu_mul_f32")
-            .build()?;
-        let encoder = device.command_encoder()?;
-        let ce: &ComputeCommandEncoder = encoder.as_ref();
-        ce.set_compute_pipeline_state(&self.pipeline);
-        ce.set_input_buffer(
-            0,
-            Some(g.buffer()),
-            g_l.start_offset() * g.dtype().size_in_bytes(),
-        );
-        ce.set_input_buffer(
-            1,
-            Some(u.buffer()),
-            u_l.start_offset() * u.dtype().size_in_bytes(),
-        );
-        ce.set_output_buffer(2, Some(&output), 0);
-        let tg = self.pipeline.max_total_threads_per_threadgroup().min(256).min(el).max(1);
-        ce.dispatch_threads(
-            MTLSize {
-                width: el,
-                height: 1,
-                depth: 1,
-            },
-            MTLSize {
-                width: tg,
-                height: 1,
-                depth: 1,
-            },
-        );
-        Ok((
-            MetalStorage::new(output, device.clone(), el, DType::F32),
-            g_l.shape().clone(),
-        ))
-    }
-}
-
-struct TopkGumbelF32Op {
-    pipeline: Arc<ComputePipeline>,
-    top_k: usize,
-    inv_t: f32,
-}
-
-impl CustomOp2 for TopkGumbelF32Op {
-    fn name(&self) -> &'static str {
-        "topk_gumbel_f32"
-    }
-
-    fn cpu_fwd(
-        &self,
-        _s1: &CpuStorage,
-        _l1: &Layout,
-        _s2: &CpuStorage,
-        _l2: &Layout,
-    ) -> candle_core::Result<(CpuStorage, Shape)> {
-        candle_core::bail!("topk_gumbel_f32 is Metal-only")
-    }
-
-    fn metal_fwd(
-        &self,
-        logits: &MetalStorage,
-        l_l: &Layout,
-        noise: &MetalStorage,
-        n_l: &Layout,
-    ) -> candle_core::Result<(MetalStorage, Shape)> {
-        if !l_l.is_contiguous() || !n_l.is_contiguous() {
-            candle_core::bail!("topk_gumbel_f32 requires contiguous inputs");
-        }
-        let vocab = l_l.shape().dims1()?;
-        if vocab > 4096 {
-            candle_core::bail!("topk_gumbel_f32 supports vocab <= 4096, got {vocab}");
-        }
-        let device = logits.device();
-        let output = device
-            .new_buffer_builder()
-            .with_size_for(1, DType::U32)
-            .with_label("topk_gumbel_f32")
-            .build()?;
-        let encoder = device.command_encoder()?;
-        let ce: &ComputeCommandEncoder = encoder.as_ref();
-        ce.set_compute_pipeline_state(&self.pipeline);
-        ce.set_input_buffer(
-            0,
-            Some(logits.buffer()),
-            l_l.start_offset() * logits.dtype().size_in_bytes(),
-        );
-        ce.set_input_buffer(
-            1,
-            Some(noise.buffer()),
-            n_l.start_offset() * noise.dtype().size_in_bytes(),
-        );
-        ce.set_output_buffer(2, Some(&output), 0);
-        let vocab_u32 = vocab as u32;
-        let topk_u32 = self.top_k as u32;
-        ce.set_bytes(3, &vocab_u32);
-        ce.set_bytes(4, &topk_u32);
-        ce.set_bytes(5, &self.inv_t);
-        ce.dispatch_thread_groups(
-            MTLSize {
-                width: 1,
-                height: 1,
-                depth: 1,
-            },
-            MTLSize {
-                width: 256,
-                height: 1,
-                depth: 1,
-            },
-        );
-        Ok((
-            MetalStorage::new(output, device.clone(), 1, DType::U32),
-            Shape::from_dims(&[1]),
-        ))
-    }
-}
-
-fn dispatch_2d(ce: &ComputeCommandEncoder, pipeline: &ComputePipeline, width: usize, height: usize) {
-    let max_tg = pipeline.max_total_threads_per_threadgroup().min(256);
-    let tg_x = width.min(32).min(max_tg).max(1);
-    let tg_y = (max_tg / tg_x).min(height).max(1);
-    ce.dispatch_threads(
-        MTLSize {
-            width,
-            height,
-            depth: 1,
-        },
-        MTLSize {
-            width: tg_x,
-            height: tg_y,
-            depth: 1,
-        },
-    );
-}
-
-impl InplaceOp3 for TopkGumbelF32Op {
-    fn name(&self) -> &'static str {
-        "topk_gumbel_f32_inplace"
-    }
-
-    fn cpu_fwd(
-        &self,
-        _s1: &mut CpuStorage,
-        _l1: &Layout,
-        _s2: &CpuStorage,
-        _l2: &Layout,
-        _s3: &CpuStorage,
-        _l3: &Layout,
-    ) -> candle_core::Result<()> {
-        candle_core::bail!("topk_gumbel_f32_inplace is Metal-only")
-    }
-
-    fn metal_fwd(
-        &self,
-        dst: &mut MetalStorage,
-        dst_l: &Layout,
-        logits: &MetalStorage,
-        l_l: &Layout,
-        noise: &MetalStorage,
-        n_l: &Layout,
-    ) -> candle_core::Result<()> {
-        if !dst_l.is_contiguous() || !l_l.is_contiguous() || !n_l.is_contiguous() {
-            candle_core::bail!("topk_gumbel_f32_inplace requires contiguous inputs");
-        }
-        let vocab = l_l.shape().dims1()?;
-        if vocab > 4096 {
-            candle_core::bail!("topk_gumbel_f32 supports vocab <= 4096, got {vocab}");
-        }
-        let device = logits.device();
-        let encoder = device.command_encoder()?;
-        let ce: &ComputeCommandEncoder = encoder.as_ref();
-        ce.set_compute_pipeline_state(&self.pipeline);
-        ce.set_input_buffer(
-            0,
-            Some(logits.buffer()),
-            l_l.start_offset() * logits.dtype().size_in_bytes(),
-        );
-        ce.set_input_buffer(
-            1,
-            Some(noise.buffer()),
-            n_l.start_offset() * noise.dtype().size_in_bytes(),
-        );
-        ce.set_output_buffer(
-            2,
-            Some(dst.buffer()),
-            dst_l.start_offset() * dst.dtype().size_in_bytes(),
-        );
-        let vocab_u32 = vocab as u32;
-        let topk_u32 = self.top_k as u32;
-        ce.set_bytes(3, &vocab_u32);
-        ce.set_bytes(4, &topk_u32);
-        ce.set_bytes(5, &self.inv_t);
-        ce.dispatch_thread_groups(
-            MTLSize {
-                width: 1,
-                height: 1,
-                depth: 1,
-            },
-            MTLSize {
-                width: 256,
-                height: 1,
-                depth: 1,
-            },
-        );
-        Ok(())
-    }
-}
-
-struct SnakeF16Op {
-    pipeline: Arc<ComputePipeline>,
-}
-
-impl CustomOp3 for SnakeF16Op {
-    fn name(&self) -> &'static str {
-        "snake_f16"
-    }
-
-    fn cpu_fwd(
-        &self,
-        _s1: &CpuStorage,
-        _l1: &Layout,
-        _s2: &CpuStorage,
-        _l2: &Layout,
-        _s3: &CpuStorage,
-        _l3: &Layout,
-    ) -> candle_core::Result<(CpuStorage, Shape)> {
-        candle_core::bail!("snake_f16 is Metal-only")
-    }
-
-    fn metal_fwd(
-        &self,
-        x: &MetalStorage,
-        x_l: &Layout,
-        a: &MetalStorage,
-        a_l: &Layout,
-        ib: &MetalStorage,
-        ib_l: &Layout,
-    ) -> candle_core::Result<(MetalStorage, Shape)> {
-        if !x_l.is_contiguous() || !a_l.is_contiguous() || !ib_l.is_contiguous() {
-            candle_core::bail!("snake_f16 requires contiguous inputs");
-        }
-        let (t, c) = x_l.shape().dims2()?;
-        let el = t * c;
-        let device = x.device();
-        let output = device
-            .new_buffer_builder()
-            .with_size_for(el, DType::F16)
-            .with_label("snake_f16")
-            .build()?;
-        let encoder = device.command_encoder()?;
-        let ce: &ComputeCommandEncoder = encoder.as_ref();
-        ce.set_compute_pipeline_state(&self.pipeline);
-        ce.set_input_buffer(0, Some(x.buffer()), x_l.start_offset() * x.dtype().size_in_bytes());
-        ce.set_input_buffer(1, Some(a.buffer()), a_l.start_offset() * a.dtype().size_in_bytes());
-        ce.set_input_buffer(2, Some(ib.buffer()), ib_l.start_offset() * ib.dtype().size_in_bytes());
-        ce.set_output_buffer(3, Some(&output), 0);
-        let c_u32 = c as u32;
-        ce.set_bytes(4, &c_u32);
-        dispatch_2d(ce, &self.pipeline, c, t);
-        Ok((
-            MetalStorage::new(output, device.clone(), el, DType::F16),
-            x_l.shape().clone(),
-        ))
-    }
-}
-
-struct AddBiasF16Op {
-    pipeline: Arc<ComputePipeline>,
-}
-
-impl CustomOp2 for AddBiasF16Op {
-    fn name(&self) -> &'static str {
-        "add_bias_f16"
-    }
-
-    fn cpu_fwd(
-        &self,
-        _s1: &CpuStorage,
-        _l1: &Layout,
-        _s2: &CpuStorage,
-        _l2: &Layout,
-    ) -> candle_core::Result<(CpuStorage, Shape)> {
-        candle_core::bail!("add_bias_f16 is Metal-only")
-    }
-
-    fn metal_fwd(
-        &self,
-        x: &MetalStorage,
-        x_l: &Layout,
-        b: &MetalStorage,
-        b_l: &Layout,
-    ) -> candle_core::Result<(MetalStorage, Shape)> {
-        if !x_l.is_contiguous() || !b_l.is_contiguous() {
-            candle_core::bail!("add_bias_f16 requires contiguous inputs");
-        }
-        let (t, c) = x_l.shape().dims2()?;
-        let el = t * c;
-        let device = x.device();
-        let output = device
-            .new_buffer_builder()
-            .with_size_for(el, DType::F16)
-            .with_label("add_bias_f16")
-            .build()?;
-        let encoder = device.command_encoder()?;
-        let ce: &ComputeCommandEncoder = encoder.as_ref();
-        ce.set_compute_pipeline_state(&self.pipeline);
-        ce.set_input_buffer(0, Some(x.buffer()), x_l.start_offset() * x.dtype().size_in_bytes());
-        ce.set_input_buffer(1, Some(b.buffer()), b_l.start_offset() * b.dtype().size_in_bytes());
-        ce.set_output_buffer(2, Some(&output), 0);
-        let c_u32 = c as u32;
-        ce.set_bytes(3, &c_u32);
-        dispatch_2d(ce, &self.pipeline, c, t);
-        Ok((
-            MetalStorage::new(output, device.clone(), el, DType::F16),
-            x_l.shape().clone(),
-        ))
-    }
-}
-
-struct AddBiasResF16Op {
-    pipeline: Arc<ComputePipeline>,
-}
-
-impl CustomOp3 for AddBiasResF16Op {
-    fn name(&self) -> &'static str {
-        "add_bias_res_f16"
-    }
-
-    fn cpu_fwd(
-        &self,
-        _s1: &CpuStorage,
-        _l1: &Layout,
-        _s2: &CpuStorage,
-        _l2: &Layout,
-        _s3: &CpuStorage,
-        _l3: &Layout,
-    ) -> candle_core::Result<(CpuStorage, Shape)> {
-        candle_core::bail!("add_bias_res_f16 is Metal-only")
-    }
-
-    fn metal_fwd(
-        &self,
-        x: &MetalStorage,
-        x_l: &Layout,
-        b: &MetalStorage,
-        b_l: &Layout,
-        res: &MetalStorage,
-        res_l: &Layout,
-    ) -> candle_core::Result<(MetalStorage, Shape)> {
-        if !x_l.is_contiguous() || !b_l.is_contiguous() || !res_l.is_contiguous() {
-            candle_core::bail!("add_bias_res_f16 requires contiguous inputs");
-        }
-        let (t, c) = x_l.shape().dims2()?;
-        let el = t * c;
-        let device = x.device();
-        let output = device
-            .new_buffer_builder()
-            .with_size_for(el, DType::F16)
-            .with_label("add_bias_res_f16")
-            .build()?;
-        let encoder = device.command_encoder()?;
-        let ce: &ComputeCommandEncoder = encoder.as_ref();
-        ce.set_compute_pipeline_state(&self.pipeline);
-        ce.set_input_buffer(0, Some(x.buffer()), x_l.start_offset() * x.dtype().size_in_bytes());
-        ce.set_input_buffer(1, Some(b.buffer()), b_l.start_offset() * b.dtype().size_in_bytes());
-        ce.set_input_buffer(
-            2,
-            Some(res.buffer()),
-            res_l.start_offset() * res.dtype().size_in_bytes(),
-        );
-        ce.set_output_buffer(3, Some(&output), 0);
-        let c_u32 = c as u32;
-        ce.set_bytes(4, &c_u32);
-        dispatch_2d(ce, &self.pipeline, c, t);
-        Ok((
-            MetalStorage::new(output, device.clone(), el, DType::F16),
-            x_l.shape().clone(),
-        ))
-    }
-}
-
-struct Im2ColK7F16Op {
-    pipeline: Arc<ComputePipeline>,
-    t_len: usize,
-    dilation: usize,
-}
-
-impl CustomOp1 for Im2ColK7F16Op {
-    fn name(&self) -> &'static str {
-        "im2col_k7_f16"
-    }
-
-    fn cpu_fwd(&self, _s: &CpuStorage, _l: &Layout) -> candle_core::Result<(CpuStorage, Shape)> {
-        candle_core::bail!("im2col_k7_f16 is Metal-only")
-    }
-
-    fn metal_fwd(&self, xp: &MetalStorage, xp_l: &Layout) -> candle_core::Result<(MetalStorage, Shape)> {
-        if !xp_l.is_contiguous() {
-            candle_core::bail!("im2col_k7_f16 requires contiguous input");
-        }
-        let (_t_tot, c) = xp_l.shape().dims2()?;
-        let out_shape = Shape::from_dims(&[self.t_len, 7 * c]);
-        let el = self.t_len * 7 * c;
-        let device = xp.device();
-        let output = device
-            .new_buffer_builder()
-            .with_size_for(el, DType::F16)
-            .with_label("im2col_k7_f16")
-            .build()?;
-        let encoder = device.command_encoder()?;
-        let ce: &ComputeCommandEncoder = encoder.as_ref();
-        ce.set_compute_pipeline_state(&self.pipeline);
-        ce.set_input_buffer(
-            0,
-            Some(xp.buffer()),
-            xp_l.start_offset() * xp.dtype().size_in_bytes(),
-        );
-        ce.set_output_buffer(1, Some(&output), 0);
-        let c_u32 = c as u32;
-        let d_u32 = self.dilation as u32;
-        ce.set_bytes(2, &c_u32);
-        ce.set_bytes(3, &d_u32);
-        dispatch_2d(ce, &self.pipeline, c, self.t_len);
-        Ok((MetalStorage::new(output, device.clone(), el, DType::F16), out_shape))
     }
 }
 
@@ -1725,14 +1081,8 @@ impl SnakeParams {
 
     fn forward(&self, x: &Tensor, kernels: Option<&FusedKernels>) -> Result<Tensor> {
         if let Some(k) = kernels {
-            if x.dtype() == DType::F16 && x.device().is_metal() {
-                return Ok(x.apply_op3_no_bwd(
-                    &self.a,
-                    &self.ib,
-                    &SnakeF16Op {
-                        pipeline: k.snake_f16.clone(),
-                    },
-                )?);
+            if x.dtype() == DType::F16 && (x.device().is_metal() || x.device().is_cuda()) {
+                return k.snake_f16(x, &self.a, &self.ib);
             }
         }
         let orig_dt = x.dtype();
@@ -1806,19 +1156,10 @@ impl CausalConv {
             x.clone()
         };
         let y = if let (Some(w_flat), Some(k)) = (&self.w_flat, kernels) {
-            if x.dtype() == DType::F16 && x.device().is_metal() {
-                let col = xp.apply_op1_no_bwd(&Im2ColK7F16Op {
-                    pipeline: k.im2col_k7_f16.clone(),
-                    t_len,
-                    dilation,
-                })?;
+            if x.dtype() == DType::F16 && (x.device().is_metal() || x.device().is_cuda()) {
+                let col = k.im2col_k7_f16(&xp, t_len, dilation)?;
                 let raw = col.matmul(w_flat)?;
-                raw.apply_op2_no_bwd(
-                    &self.b,
-                    &AddBiasF16Op {
-                        pipeline: k.add_bias_f16.clone(),
-                    },
-                )?
+                k.add_bias_f16(&raw, &self.b)?
             } else {
                 let mut acc = xp
                     .narrow(0, 0, t_len)?
@@ -2080,7 +1421,11 @@ impl CodecDecoder {
             prev.push(Tensor::zeros((1, b.in_channels), bdt, &self.dev)?);
             let mut r_states = Vec::with_capacity(3);
             for (rb, &d) in b.res.iter().zip(&[1usize, 3, 9]) {
-                r_states.push(Tensor::zeros((rb.c1.hist_len(d), rb.c1.in_channels), bdt, &self.dev)?);
+                r_states.push(Tensor::zeros(
+                    (rb.c1.hist_len(d), rb.c1.in_channels),
+                    bdt,
+                    &self.dev,
+                )?);
             }
             res.push(r_states);
         }
@@ -2215,13 +1560,13 @@ impl CodecDecoder {
             st.v[i] = v_full.narrow(2, n, keep)?.contiguous()?;
 
             let a = if let Some(ref mask) = mask_opt {
-                sdpa(&q, &k_full, &v_full, Some(mask), false, scale, 1.0)?
+                self.kernels.sdpa(&q, &k_full, &v_full, Some(mask), false, scale)?
             } else {
                 // n == 1: keep only valid past keys [0..=start] within sliding window
                 let valid = start.min(keep);
                 let k_v = k_full.narrow(2, keep - valid, valid + 1)?;
                 let v_v = v_full.narrow(2, keep - valid, valid + 1)?;
-                sdpa(&q, &k_v, &v_v, None, false, scale, 1.0)?
+                self.kernels.sdpa(&q, &k_v, &v_v, None, false, scale)?
             };
             let a = a
                 .squeeze(0)?
@@ -2270,7 +1615,7 @@ impl CodecDecoder {
         let h = self.conv0.forward(&h, &mut st.conv0, 1, None)?;
         let mut h = h.to_dtype(self.body_dtype)?;
 
-        // Four upsampling blocks (rates 8, 5, 4, 3 in F16 with custom fused Metal kernels)
+        // Four upsampling blocks (rates 8, 5, 4, 3 in F16 with custom fused GPU kernels)
         let use_fused = self.body_dtype == DType::F16;
         for (bi, bp) in self.blocks.iter().enumerate() {
             let t = h.dim(0)?;
@@ -2281,13 +1626,7 @@ impl CodecDecoder {
             let ya = x_sn.matmul(&bp.tw_a)?;
             let yb = xs.matmul(&bp.tw_b)?;
             let y = if use_fused {
-                ya.apply_op3_no_bwd(
-                    &bp.tb,
-                    &yb,
-                    &AddBiasResF16Op {
-                        pipeline: self.kernels.add_bias_res_f16.clone(),
-                    },
-                )?
+                self.kernels.add_bias_res_f16(&ya, &bp.tb, &yb)?
             } else {
                 (ya.broadcast_add(&bp.tb)? + yb)?
             };
@@ -2305,13 +1644,7 @@ impl CodecDecoder {
                 let s2_out = rb.s2.forward(&h1, Some(&self.kernels))?;
                 let w2_out = s2_out.matmul(&rb.w2)?;
                 x2 = if use_fused {
-                    w2_out.apply_op3_no_bwd(
-                        &rb.b2,
-                        &x2,
-                        &AddBiasResF16Op {
-                            pipeline: self.kernels.add_bias_res_f16.clone(),
-                        },
-                    )?
+                    self.kernels.add_bias_res_f16(&w2_out, &rb.b2, &x2)?
                 } else {
                     (x2 + w2_out.broadcast_add(&rb.b2)?)?
                 };
@@ -2352,29 +1685,11 @@ impl CodecDecoder {
     }
 }
 
-/// Single-dispatch fused Metal top-k + Gumbel argmax over `[vocab]` F32 logits.
-#[cfg(test)]
-fn gpu_topk_gumbel_sample(
-    logits: &Tensor, // [V] F32 (raw unscaled logits)
-    noise_g: &Tensor, // [V] F32
-    top_k: usize,
-    inv_t: f32,
-    kernels: &FusedKernels,
-) -> Result<Tensor> {
-    Ok(logits.apply_op2_no_bwd(
-        noise_g,
-        &TopkGumbelF32Op {
-            pipeline: kernels.topk_gumbel_f32.clone(),
-            top_k,
-            inv_t,
-        },
-    )?)
-}
+// --------------------------------------------------------------------------- Main GPU Engine
 
-// --------------------------------------------------------------------------- Main Metal Engine
-
-pub struct LibraMetalEngine {
+pub struct LibraGpuEngine {
     pub cfg: LibraConfig,
+    backend_label: &'static str,
     lang: String,
     voice: LibraVoice,
     style: Option<String>,
@@ -2399,7 +1714,7 @@ pub struct LibraMetalEngine {
     decoder: CodecDecoder,
 }
 
-impl LibraMetalEngine {
+impl LibraGpuEngine {
     #[allow(clippy::too_many_arguments)]
     pub fn load(
         dir: &Path,
@@ -2409,6 +1724,7 @@ impl LibraMetalEngine {
         pace: Option<&str>,
         seed: u32,
         lexicon: Option<&Path>,
+        backend: LibraGpuBackend,
         quant: LibraQuant,
         quiet: bool,
     ) -> Result<Self> {
@@ -2421,8 +1737,25 @@ impl LibraMetalEngine {
         }
 
         let front = LibraFrontend::load(dir, lexicon)?;
-        let dev = Device::new_metal(0)
-            .map_err(|e| anyhow!("Failed to initialize Apple Metal GPU device: {e}"))?;
+        let dev = match backend {
+            #[cfg(target_os = "macos")]
+            LibraGpuBackend::Metal => Device::new_metal(0)
+                .map_err(|e| anyhow!("Failed to initialize Apple Metal GPU device: {e}"))?,
+            #[cfg(feature = "cuda")]
+            LibraGpuBackend::Cuda { device_id } => Device::new_cuda(device_id)
+                .map_err(|e| anyhow!("Failed to initialize NVIDIA CUDA GPU device {device_id}: {e}"))?,
+        };
+
+        #[cfg(feature = "cuda")]
+        if matches!(backend, LibraGpuBackend::Cuda { .. })
+            && quant == LibraQuant::Bf16
+            && !crate::libra_cuda_kernels::cuda_supports_bf16(&dev)
+        {
+            bail!(
+                "BF16 on CUDA requires an Ampere or newer GPU (SM 8.0+). Use `--quant q8` (default) on this GPU."
+            );
+        }
+
         let kernels = FusedKernels::compile(&dev)?;
 
         let talker_max_pos = cfg.max_frames + 1024;
@@ -2542,6 +1875,7 @@ impl LibraMetalEngine {
 
         Ok(Self {
             cfg,
+            backend_label: backend.label(),
             lang: lang_norm,
             voice: resolved_voice,
             style: style.map(|s| s.to_string()),
@@ -2587,7 +1921,7 @@ impl LibraMetalEngine {
         }
     }
 
-    /// Run all 15 residual code steps completely on Metal GPU (zero CPU↔GPU sync stalls inside
+    /// Run all 15 residual code steps completely on GPU (zero CPU↔GPU sync stalls inside
     /// the residual loop!), writing sampled codes directly into `res_buf[frame * 15 ..]`.
     #[allow(clippy::too_many_arguments)]
     fn run_residuals_gpu(
@@ -2611,15 +1945,10 @@ impl LibraMetalEngine {
 
         let c0_emb = self.codec_emb.forward_one(c0)?; // [1, 2048]
         let x0 = self.proj(&Tensor::cat(&[h_last, &c0_emb], 0)?)?; // [2, 1024]
-        let out0 = self.predictor.forward(x0, 0, pred_kv, Some(&self.kernels))?;
+        let out0 = self.predictor.forward(x0, 0, pred_kv, &self.kernels)?;
         let mut h = rms_norm(&out0.narrow(0, 1, 1)?, &self.predictor.norm, self.predictor.eps)?;
 
         let mut emb_sum = c0_emb;
-        let topk_op = TopkGumbelF32Op {
-            pipeline: self.kernels.topk_gumbel_f32.clone(),
-            top_k,
-            inv_t,
-        };
 
         for g in 1..g_total {
             let lg_raw = self.pred_head[g - 1].forward(&h)?.squeeze(0)?;
@@ -2627,11 +1956,12 @@ impl LibraMetalEngine {
                 lg_raw
             } else {
                 lg_raw.to_dtype(DType::F32)?
-            }; // [2048] F32 on Metal
+            }; // [2048] F32 on GPU
             let noise_g = noise_all.i(g - 1)?; // [2048] F32 contiguous row
             let slot = frame * n_res + (g - 1);
             let cg_slot = res_buf.narrow(0, slot, 1)?;
-            cg_slot.inplace_op3(&lg, &noise_g, &topk_op)?;
+            self.kernels
+                .topk_gumbel_f32_inplace(&cg_slot, &lg, &noise_g, top_k, inv_t)?;
 
             let cg_emb = self.pred_emb[g - 1].forward(&cg_slot)?;
             emb_sum = (emb_sum + &cg_emb)?;
@@ -2642,7 +1972,7 @@ impl LibraMetalEngine {
             let x_next = self.proj(&cg_emb)?;
             let out_g = self
                 .predictor
-                .forward(x_next, g + 1, pred_kv, Some(&self.kernels))?;
+                .forward(x_next, g + 1, pred_kv, &self.kernels)?;
             h = rms_norm(&out_g, &self.predictor.norm, self.predictor.eps)?;
         }
         Ok(emb_sum)
@@ -2678,7 +2008,7 @@ impl LibraMetalEngine {
 
         let x_pre = (self.text_embed(&ti)?
             + self.codec_emb.forward(&ci)?.broadcast_mul(&cm)?)?;
-        let pre_out = self.talker.forward(x_pre, 0, &talker_kv, Some(&self.kernels))?;
+        let pre_out = self.talker.forward(x_pre, 0, &talker_kv, &self.kernels)?;
         let mut h_last = rms_norm(
             &pre_out.narrow(0, p_len - 1, 1)?,
             &self.talker.norm,
@@ -2733,7 +2063,7 @@ impl LibraMetalEngine {
                 let x_step = (emb_sum + &self.pad_embed)?;
                 let out_step = self
                     .talker
-                    .forward(x_step, p_len + f, &talker_kv, Some(&self.kernels))?;
+                    .forward(x_step, p_len + f, &talker_kv, &self.kernels)?;
                 h_last = rms_norm(&out_step, &self.talker.norm, self.talker.eps)?;
                 talker_s += tt.elapsed().as_secs_f64();
             }
@@ -2811,7 +2141,8 @@ impl LibraMetalEngine {
             let dec_s = t_dec.elapsed().as_secs_f64();
             if profile {
                 eprintln!(
-                    "  [metal profile utt {}] {} frames | talker {:.3}s | predictor {:.3}s | decoder {:.3}s",
+                    "  [{} profile utt {}] {} frames | talker {:.3}s | predictor {:.3}s | decoder {:.3}s",
+                    self.backend_label,
                     i + 1,
                     codes.len(),
                     talker_s,
@@ -2834,10 +2165,31 @@ impl LibraMetalEngine {
 mod tests {
     use super::*;
     use crate::libra::{sample_residual_code, LibraSampling};
+    use candle_nn::ops::softmax_last_dim;
+
+    fn test_gpu_device() -> Option<Device> {
+        #[cfg(feature = "cuda")]
+        {
+            let gpu_id = std::env::var("TINY_VOICEBOX_GPU")
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(0);
+            if let Ok(Ok(dev)) = std::panic::catch_unwind(|| Device::new_cuda(gpu_id)) {
+                return Some(dev);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(Ok(dev)) = std::panic::catch_unwind(|| Device::new_metal(0)) {
+                return Some(dev);
+            }
+        }
+        None
+    }
 
     #[test]
     fn gpu_topk_gumbel_matches_cpu_exact() -> Result<()> {
-        let Ok(Ok(dev)) = std::panic::catch_unwind(|| Device::new_metal(0)) else {
+        let Some(dev) = test_gpu_device() else {
             return Ok(());
         };
         let kernels = FusedKernels::compile(&dev)?;
@@ -2881,20 +2233,13 @@ mod tests {
             );
             let lg_t = Tensor::from_vec(logits, (2048,), &dev)?;
             let n_t = Tensor::from_vec(noise_vec, (2048,), &dev)?;
-            let gpu_pick = gpu_topk_gumbel_sample(&lg_t, &n_t, 50, 2.0, &kernels)?
+            let gpu_pick = kernels
+                .topk_gumbel_f32(&lg_t, &n_t, 50, 2.0)?
                 .to_vec1::<u32>()?[0] as usize;
             assert_eq!(gpu_pick, cpu_pick, "mismatch on trial {trial}");
             let slot_buf = Tensor::zeros((3,), DType::U32, &dev)?;
             let slot = slot_buf.narrow(0, 1, 1)?;
-            slot.inplace_op3(
-                &lg_t,
-                &n_t,
-                &TopkGumbelF32Op {
-                    pipeline: kernels.topk_gumbel_f32.clone(),
-                    top_k: 50,
-                    inv_t: 2.0,
-                },
-            )?;
+            kernels.topk_gumbel_f32_inplace(&slot, &lg_t, &n_t, 50, 2.0)?;
             let ip_pick = slot_buf.to_vec1::<u32>()?[1] as usize;
             assert_eq!(ip_pick, cpu_pick, "inplace mismatch on trial {trial}");
         }
@@ -2918,10 +2263,7 @@ mod tests {
         gguf_file::write(&mut buf, &[("test.quant", &v)], &[("w", &qt), ("norm", &qt_norm)])?;
         buf.set_position(0);
 
-        let dev = std::panic::catch_unwind(|| Device::new_metal(0))
-            .ok()
-            .and_then(|r| r.ok())
-            .unwrap_or(Device::Cpu);
+        let dev = test_gpu_device().unwrap_or(Device::Cpu);
 
         let content = gguf_file::Content::read(&mut buf)?;
         let loaded_w = QMatMul::from_qtensor(content.tensor(&mut buf, "w", &dev)?)?;
@@ -2977,8 +2319,8 @@ mod tests {
     }
 
     #[test]
-    fn fused_metal_kernels_match_reference() -> Result<()> {
-        let Ok(Ok(dev)) = std::panic::catch_unwind(|| Device::new_metal(0)) else {
+    fn fused_gpu_kernels_match_reference() -> Result<()> {
+        let Some(dev) = test_gpu_device() else {
             return Ok(());
         };
         let kernels = FusedKernels::compile(&dev)?;
@@ -3004,8 +2346,8 @@ mod tests {
         }
 
         // 2. AddBias + AddBiasRes F16
-        let ab_fused = x
-            .apply_op2_no_bwd(&b, &AddBiasF16Op { pipeline: kernels.add_bias_f16.clone() })?
+        let ab_fused = kernels
+            .add_bias_f16(&x, &b)?
             .to_dtype(DType::F32)?
             .flatten_all()?
             .to_vec1::<f32>()?;
@@ -3014,8 +2356,8 @@ mod tests {
             assert!((u - v).abs() < 2e-3, "add_bias_f16 mismatch: {u} vs {v}");
         }
 
-        let abr_fused = x
-            .apply_op3_no_bwd(&b, &res, &AddBiasResF16Op { pipeline: kernels.add_bias_res_f16.clone() })?
+        let abr_fused = kernels
+            .add_bias_res_f16(&x, &b, &res)?
             .to_dtype(DType::F32)?
             .flatten_all()?
             .to_vec1::<f32>()?;
@@ -3046,13 +2388,8 @@ mod tests {
         let u_v: Vec<f32> = (0..(2 * 128)).map(|i| (((i * 41 + 3) % 100) as f32 - 50.0) / 20.0).collect();
         let g = Tensor::from_vec(g_v, (2, 128), &dev)?;
         let u = Tensor::from_vec(u_v, (2, 128), &dev)?;
-        let sm_fused = g
-            .apply_op2_no_bwd(
-                &u,
-                &SiluMulF32Op {
-                    pipeline: kernels.silu_mul_f32.clone(),
-                },
-            )?
+        let sm_fused = kernels
+            .silu_mul_f32(&g, &u)?
             .flatten_all()?
             .to_vec1::<f32>()?;
         let sm_ref = (g.silu()? * u)?.flatten_all()?.to_vec1::<f32>()?;
@@ -3072,16 +2409,8 @@ mod tests {
         let cs = Tensor::from_vec(cs_v, (1, 128), &dev)?;
         let cos_t = Tensor::from_vec(cos_v, (1, 64), &dev)?;
         let sin_t = Tensor::from_vec(sin_v, (1, 64), &dev)?;
-        let rr_fused = q_lin
-            .apply_op3_no_bwd(
-                &nw,
-                &cs,
-                &RmsNormRope128F32Op {
-                    pipeline: kernels.rmsnorm_rope_128_f32.clone(),
-                    n_heads: 8,
-                    eps: 1e-6,
-                },
-            )?
+        let rr_fused = kernels
+            .rmsnorm_rope_128_f32(&q_lin, &nw, &cs, 8, 1e-6)?
             .flatten_all()?
             .to_vec1::<f32>()?;
         let rr_ref = rope(
@@ -3093,6 +2422,119 @@ mod tests {
         .to_vec1::<f32>()?;
         for (&a, &b) in rr_fused.iter().zip(rr_ref.iter()) {
             assert!((a - b).abs() < 1e-5, "rmsnorm_rope_128_f32 mismatch: {a} vs {b}");
+        }
+
+        // 6. SDPA GQA decode (F32 & BF16) with non-contiguous KV cache + non-zero start_offset
+        let (n_heads, n_kv, max_seq, hd) = (16usize, 8usize, 64usize, 128usize);
+        let scale = (hd as f32).powf(-0.5);
+        let q_data: Vec<f32> = (0..(n_heads * hd))
+            .map(|i| (((i * 17 + 3) % 97) as f32 - 48.0) / 40.0)
+            .collect();
+        let k_data: Vec<f32> = (0..(n_kv * max_seq * hd))
+            .map(|i| (((i * 29 + 11) % 89) as f32 - 44.0) / 40.0)
+            .collect();
+        let v_data: Vec<f32> = (0..(n_kv * max_seq * hd))
+            .map(|i| (((i * 31 + 7) % 83) as f32 - 41.0) / 40.0)
+            .collect();
+        let q_t = Tensor::from_vec(q_data, (1, n_heads, 1, hd), &dev)?;
+        let k_full = Tensor::from_vec(k_data, (1, n_kv, max_seq, hd), &dev)?;
+        let v_full = Tensor::from_vec(v_data, (1, n_kv, max_seq, hd), &dev)?;
+        // Non-zero start_offset (start=5, len=23) inside a larger cache
+        let k_sub = k_full.narrow(2, 5, 23)?;
+        let v_sub = v_full.narrow(2, 5, 23)?;
+
+        let sdpa_out = kernels
+            .sdpa(&q_t, &k_sub, &v_sub, None, false, scale)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let k_rep = k_sub
+            .unsqueeze(2)?
+            .expand((1, n_kv, n_heads / n_kv, 23, hd))?
+            .reshape((1, n_heads, 23, hd))?
+            .contiguous()?;
+        let v_rep = v_sub
+            .unsqueeze(2)?
+            .expand((1, n_kv, n_heads / n_kv, 23, hd))?
+            .reshape((1, n_heads, 23, hd))?
+            .contiguous()?;
+        let att = (q_t.matmul(&k_rep.transpose(2, 3)?)? * (scale as f64))?;
+        let sdpa_ref = softmax_last_dim(&att)?
+            .matmul(&v_rep)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        for (&a, &b) in sdpa_out.iter().zip(sdpa_ref.iter()) {
+            assert!((a - b).abs() < 1e-4, "sdpa_decode_f32 mismatch: {a} vs {b}");
+        }
+
+        // Also test BF16 decode SDPA when supported
+        let bf16_ok = {
+            #[cfg(feature = "cuda")]
+            {
+                !dev.is_cuda() || crate::libra_cuda_kernels::cuda_supports_bf16(&dev)
+            }
+            #[cfg(not(feature = "cuda"))]
+            {
+                true
+            }
+        };
+        if bf16_ok {
+            let q_bf = q_t.to_dtype(DType::BF16)?;
+            let k_bf = k_full.to_dtype(DType::BF16)?.narrow(2, 5, 23)?;
+            let v_bf = v_full.to_dtype(DType::BF16)?.narrow(2, 5, 23)?;
+            let sdpa_bf = kernels
+                .sdpa(&q_bf, &k_bf, &v_bf, None, false, scale)?
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            for (&a, &b) in sdpa_bf.iter().zip(sdpa_ref.iter()) {
+                assert!((a - b).abs() < 2e-2, "sdpa_decode_bf16 mismatch: {a} vs {b}");
+            }
+        }
+
+        // 7. SDPA causal prefill (q_len > 1, GQA) and explicit sliding-window mask
+        let q_pre_data: Vec<f32> = (0..(n_heads * 7 * hd))
+            .map(|i| (((i * 13 + 5) % 97) as f32 - 48.0) / 40.0)
+            .collect();
+        let q_pre = Tensor::from_vec(q_pre_data, (1, n_heads, 7, hd), &dev)?;
+        let k_pre = k_full.narrow(2, 0, 7)?;
+        let v_pre = v_full.narrow(2, 0, 7)?;
+        let pre_out = kernels
+            .sdpa(&q_pre, &k_pre, &v_pre, None, true, scale)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let k_pre_rep = k_pre
+            .unsqueeze(2)?
+            .expand((1, n_kv, n_heads / n_kv, 7, hd))?
+            .reshape((1, n_heads, 7, hd))?
+            .contiguous()?;
+        let v_pre_rep = v_pre
+            .unsqueeze(2)?
+            .expand((1, n_kv, n_heads / n_kv, 7, hd))?
+            .reshape((1, n_heads, 7, hd))?
+            .contiguous()?;
+        let mut cm_v = vec![0.0f32; 7 * 7];
+        for i in 0..7 {
+            for j in (i + 1)..7 {
+                cm_v[i * 7 + j] = f32::NEG_INFINITY;
+            }
+        }
+        let cm = Tensor::from_vec(cm_v, (1, 1, 7, 7), &dev)?
+            .broadcast_as((1, n_heads, 7, 7))?
+            .contiguous()?;
+        let pre_ref = softmax_last_dim(&(q_pre.matmul(&k_pre_rep.transpose(2, 3)?)? * (scale as f64))?.broadcast_add(&cm)?)?
+            .matmul(&v_pre_rep)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        for (&a, &b) in pre_out.iter().zip(pre_ref.iter()) {
+            assert!((a - b).abs() < 1e-4, "sdpa causal prefill mismatch: {a} vs {b}");
+        }
+
+        let mask_out = kernels
+            .sdpa(&q_pre, &k_pre, &v_pre, Some(&cm), false, scale)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        for (&a, &b) in mask_out.iter().zip(pre_ref.iter()) {
+            assert!((a - b).abs() < 1e-4, "sdpa explicit mask mismatch: {a} vs {b}");
         }
         Ok(())
     }

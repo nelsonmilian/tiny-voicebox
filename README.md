@@ -1,6 +1,6 @@
 # tiny-voicebox
 
-`tiny-voicebox` is a self-bootstrapping, offline text-to-speech CLI written in Rust (zero Python, zero PyTorch, zero espeak-ng), powered by Apache 2.0 [Kitten-TTS 2](https://huggingface.co/KittenML) (Pico 7.2M, Nano 17M, Mini 82M), [Kokoro-82M v1.0](https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX), and [Libra-TTS 0.3B](https://huggingface.co/Ekam/Libra-TTS) via ONNX Runtime (`ort`) and Apple Metal (`candle` on macOS).
+`tiny-voicebox` is a self-bootstrapping, offline text-to-speech CLI written in Rust (zero Python, zero PyTorch, zero espeak-ng), powered by Apache 2.0 [Kitten-TTS 2](https://huggingface.co/KittenML) (Pico 7.2M, Nano 17M, Mini 82M), [Kokoro-82M v1.0](https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX), and [Libra-TTS 0.3B](https://huggingface.co/Ekam/Libra-TTS) via ONNX Runtime (`ort`), Apple Metal (`candle` on macOS), and NVIDIA CUDA (`candle` with `--features cuda` on Linux/Windows).
 
 ## Models
 
@@ -10,15 +10,23 @@
 | `nano` *(default)* | 17M INT4 | ~28 MB | Fast everyday speech | 10 EN + 4 ES |
 | `mini` | 82M INT8 | ~96 MB | High-fidelity Kitten-TTS 2 | 11 EN + 13 ES |
 | `kokoro` | 82M Q8 | ~98 MB | Studio-grade narration (Kokoro-82M v1.0) | 28 EN (US/UK) + 3 ES |
-| `libra` | 0.3B Q8/FP32 | ~680 MB (Mac Metal Q8) / ~1.75 GB (ONNX) | Expressive 16-language raw-text LLM TTS (Libra-TTS) | 8 voices, 16 langs, 12 styles + tags |
+| `libra` | 0.3B Q8/FP32 | ~680 MB (Metal/CUDA Q8) / ~1.75 GB (ONNX) | Expressive 16-language raw-text LLM TTS (Libra-TTS) | 8 voices, 16 langs, 12 styles + tags |
 
 ## Quick Start
 
 `tiny-voicebox` is **self-bootstrapping**: on first run, if the requested model isn't found locally, it automatically downloads and SHA-256-verifies the Apache 2.0 weights into `~/.local/share/tiny-voicebox/` (pass `--offline` to disable auto-download).
 
 ```bash
-# 1. Build standalone Rust release binary
+# 1. Build standalone Rust release binary (macOS includes Metal GPU automatically; Linux/Windows CPU default)
 cargo build --release --manifest-path tiny-voicebox/Cargo.toml
+
+# 1b. Or build with NVIDIA CUDA GPU support on Linux/Windows (requires CUDA Toolkit 11.4–13.x, zero cuDNN needed):
+cargo build --release --features cuda --manifest-path tiny-voicebox/Cargo.toml
+# Tip: if a conda/mamba `nvcc` shadows your system CUDA toolkit, point to /usr/local/cuda:
+# CUDA_HOME=/usr/local/cuda PATH="/usr/local/cuda/bin:$PATH" cargo build --release --features cuda --manifest-path tiny-voicebox/Cargo.toml
+
+# Optional: also enable ONNX Runtime CUDA EP for Kitten/Kokoro (requires CUDA 13 + cuDNN 9):
+# cargo build --release --features cuda,ort-cuda --manifest-path tiny-voicebox/Cargo.toml
 
 # 2. Install to ~/.local/bin/tiny-voicebox + ~/.agents/skills/tiny-voicebox/SKILL.md
 ./scripts/install.sh
@@ -33,12 +41,13 @@ tiny-voicebox download --size all
 ## Usage
 
 ```bash
-# Expressive 16-language narration with Libra-TTS (0.3B: Candle Metal GPU on macOS, ONNX CPU elsewhere)
+# Expressive 16-language narration with Libra-TTS (auto-uses Metal on macOS, CUDA when built with --features cuda, ONNX CPU elsewhere)
 tiny-voicebox --model libra -v nina --style documentary --play "Before you touch a single formula, ask why GPT was invented."
 tiny-voicebox --model libra -v jon --style warm --pace slow -o story.wav "He paused <short pause> and smiled <chuckle>."
 tiny-voicebox --model libra -v sofia -l es --play "Hola, esta es una prueba en español con Libra."
-# Force BF16 on Metal or CPU ONNX backend on macOS if desired:
-tiny-voicebox --model libra --quant bf16 -v nina -o out.wav "Running Libra Metal in BF16."
+# Force CUDA GPU index, BF16 weights (Metal or NVIDIA Ampere+ SM 8.0), or CPU ONNX backend:
+tiny-voicebox --model libra --device cuda --gpu 0 -v nina -o out.wav "Running Libra on CUDA Q8."
+tiny-voicebox --model libra --quant bf16 -v nina -o out.wav "Running Libra GPU in BF16."
 tiny-voicebox --model libra --device cpu -v nina -o out.wav "Running Libra on CPU ONNX."
 
 # Studio-grade narration with Kokoro-82M (default EN voice: af_heart; male: am_michael, bm_george)
@@ -56,7 +65,7 @@ tiny-voicebox --size pico --play "Running on seven million parameters completely
 tiny-voicebox --model kokoro -v ef_dora --play "Hola, ¿qué tal? Hoy hace un día maravilloso."
 tiny-voicebox --model mini -v lucia -l es -o hola.wav "Buenos días desde Tiny Voicebox."
 
-# Custom pronunciation overrides ({"word": "Misaki IPA"})
+# Custom pronunciation overrides ({"word": "IPA"})
 tiny-voicebox --model kokoro --lexicon custom.json -o out.wav "Custom technical names pronounce cleanly."
 
 # List voices, benchmark, or install agent SKILL.md
@@ -67,8 +76,14 @@ tiny-voicebox --model kokoro --benchmark 3 "Some days, the smallest moments are 
 tiny-voicebox skill --install --global
 ```
 
+## Linux Notes
+
+- **Speaker playback (`--play`):** Automatically tries `pw-play` (PipeWire), `paplay` (PulseAudio), `aplay` (ALSA), and `ffplay`.
+- **Multi-GPU selection:** Pass `--gpu <INDEX>` (or set `TINY_VOICEBOX_GPU=<INDEX>` or `CUDA_VISIBLE_DEVICES=<INDEX>`).
+- **Graceful CPU fallback:** A binary built with `--features cuda` automatically falls back to ONNX CPU when `--device auto` detects no NVIDIA GPU.
+
 ## License & Attribution
 
 - **License:** [Apache 2.0](LICENSE)
 - **Models:** [KittenML/kitten-tts-2-{pico,nano,mini}](https://huggingface.co/KittenML), [onnx-community/Kokoro-82M-v1.0-ONNX](https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX), & [Ekam/Libra-TTS](https://huggingface.co/Ekam/Libra-TTS) (Apache 2.0)
-- **Runtime:** [ort](https://github.com/pykeio/ort) (ONNX Runtime for Rust) & [candle](https://github.com/huggingface/candle) (Metal GPU on macOS)
+- **Runtime:** [ort](https://github.com/pykeio/ort) (ONNX Runtime for Rust) & [candle](https://github.com/huggingface/candle) (Apple Metal on macOS, NVIDIA CUDA with `--features cuda`)

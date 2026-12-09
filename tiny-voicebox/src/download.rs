@@ -122,7 +122,7 @@ const LIBRA_FILES: &[FileSpec<'static>] = &[
     },
 ];
 
-const LIBRA_METAL_FILES: &[FileSpec<'static>] = &[
+const LIBRA_GPU_FILES: &[FileSpec<'static>] = &[
     FileSpec { remote: "config.json", sha256: None },
     FileSpec {
         remote: "tokenizer.json",
@@ -144,7 +144,9 @@ const LIBRA_METAL_FILES: &[FileSpec<'static>] = &[
 pub fn model_folder_name(family: &str) -> String {
     match family {
         "kokoro" => "kokoro".to_string(),
-        "libra" | "libra-metal" | "libra-metal-bf16" => "libra".to_string(),
+        "libra" | "libra-gpu" | "libra-gpu-bf16" | "libra-metal" | "libra-metal-bf16" => {
+            "libra".to_string()
+        }
         _ => format!("kitten-{family}"),
     }
 }
@@ -316,17 +318,17 @@ pub fn ensure_model_downloaded(family: &str, out_dir: &Path, quiet: bool) -> Res
             "Libra-TTS (0.3B 16-lang ONNX ~1.75 GB, Apache 2.0)",
             LIBRA_FILES,
         ),
-        "libra-metal" | "libra-metal-bf16" => (
+        "libra-gpu" | "libra-gpu-bf16" | "libra-metal" | "libra-metal-bf16" => (
             LIBRA_REPO,
-            "Libra-TTS (0.3B 16-lang Metal safetensors ~1.0 GB, Apache 2.0)",
-            LIBRA_METAL_FILES,
+            "Libra-TTS (0.3B 16-lang GPU safetensors ~1.0 GB, Apache 2.0)",
+            LIBRA_GPU_FILES,
         ),
-        other => bail!("Unknown model '{other}' (expected 'pico', 'nano', 'mini', 'kokoro', 'libra', or 'libra-metal')"),
+        other => bail!("Unknown model '{other}' (expected 'pico', 'nano', 'mini', 'kokoro', 'libra', or 'libra-gpu')"),
     };
     let base_url = match family {
         "kokoro" => std::env::var("TINY_VOICEBOX_KOKORO_HF_BASE_URL")
             .unwrap_or_else(|_| default_base.to_string()),
-        "libra" | "libra-metal" | "libra-metal-bf16" => {
+        "libra" | "libra-gpu" | "libra-gpu-bf16" | "libra-metal" | "libra-metal-bf16" => {
             std::env::var("TINY_VOICEBOX_LIBRA_HF_BASE_URL")
                 .unwrap_or_else(|_| default_base.to_string())
         }
@@ -338,7 +340,8 @@ pub fn ensure_model_downloaded(family: &str, out_dir: &Path, quiet: bool) -> Res
         eprintln!("Downloading {label} -> {}", out_dir.display());
     }
     let agent = build_agent();
-    let has_libra_q8 = family == "libra-metal" && out_dir.join("model.q8_0.gguf").is_file();
+    let has_libra_q8 =
+        matches!(family, "libra-gpu" | "libra-metal") && out_dir.join("model.q8_0.gguf").is_file();
     for spec in files {
         if has_libra_q8 && spec.remote == "model.safetensors" {
             continue;
@@ -370,8 +373,11 @@ pub fn ensure_model_downloaded(family: &str, out_dir: &Path, quiet: bool) -> Res
 
 /// Returns `true` if `dir` contains all core files + installed weights for `family`.
 pub fn is_model_complete(dir: &Path, family: &str) -> bool {
-    if family == "libra-metal" || family == "libra-metal-bf16" {
-        let has_model = if family == "libra-metal-bf16" {
+    if matches!(
+        family,
+        "libra-gpu" | "libra-gpu-bf16" | "libra-metal" | "libra-metal-bf16"
+    ) {
+        let has_model = if matches!(family, "libra-gpu-bf16" | "libra-metal-bf16") {
             dir.join("model.safetensors").is_file()
         } else {
             dir.join("model.q8_0.gguf").is_file() || dir.join("model.safetensors").is_file()

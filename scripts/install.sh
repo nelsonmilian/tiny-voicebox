@@ -12,6 +12,7 @@ BIN_DIR="${HOME}/.local/bin"
 if [ ! -x "$BIN_SRC" ]; then
   echo "error: release binary not found at $BIN_SRC" >&2
   echo "Run: cargo build --release --manifest-path tiny-voicebox/Cargo.toml" >&2
+  echo "Or with NVIDIA CUDA: cargo build --release --features cuda --manifest-path tiny-voicebox/Cargo.toml" >&2
   exit 1
 fi
 
@@ -19,7 +20,15 @@ mkdir -p "$SHARE_DIR" "$BIN_DIR"
 cp "$BIN_SRC" "${SHARE_DIR}/tiny-voicebox"
 chmod +x "${SHARE_DIR}/tiny-voicebox"
 
-for fam in kitten-nano kitten-pico; do
+# Copy any dynamic ONNX Runtime execution provider libraries (e.g. from --features ort-cuda)
+BIN_DIR_SRC="$(dirname "$BIN_SRC")"
+for so in "${BIN_DIR_SRC}"/libonnxruntime*.so* "${BIN_DIR_SRC}"/libonnxruntime*.dylib; do
+  if [ -e "$so" ]; then
+    cp -L "$so" "${SHARE_DIR}/"
+  fi
+done
+
+for fam in kitten-nano kitten-pico kitten-mini kokoro libra; do
   if [ -d "${ROOT_DIR}/dist/${fam}" ]; then
     rm -rf "${SHARE_DIR:?}/${fam}"
     cp -R "${ROOT_DIR}/dist/${fam}" "${SHARE_DIR}/${fam}"

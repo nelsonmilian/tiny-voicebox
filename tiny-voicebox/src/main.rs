@@ -5,8 +5,12 @@ mod kitten_g2p;
 mod kokoro;
 mod libra;
 mod libra_bpe;
+#[cfg(feature = "cuda")]
+mod libra_cuda_kernels;
+#[cfg(any(target_os = "macos", feature = "cuda"))]
+mod libra_gpu;
 #[cfg(target_os = "macos")]
-mod libra_metal;
+mod libra_metal_kernels;
 mod skill;
 
 use std::fs;
@@ -24,8 +28,10 @@ use crate::download::{
 use crate::kitten::{KittenConfig, KittenEngine};
 use crate::kokoro::{KokoroEngine, KOKORO_SAMPLE_RATE, KOKORO_VOICES};
 use crate::libra::{LibraConfig, LibraEngine};
-#[cfg(target_os = "macos")]
-use crate::libra_metal::{quantize_libra_to_q8, LibraMetalEngine, LibraQuant, LIBRA_Q8_FILENAME};
+#[cfg(any(target_os = "macos", feature = "cuda"))]
+use crate::libra_gpu::{
+    quantize_libra_to_q8, LibraGpuBackend, LibraGpuEngine, LibraQuant, LIBRA_Q8_FILENAME,
+};
 use crate::skill::{install_skill, SKILL_MD};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -38,25 +44,27 @@ enum ModelSize {
     Mini,
     /// Kokoro-82M v1.0 (82M params, 92 MB Q8, 31 EN+ES studio-grade voices)
     Kokoro,
-    /// Libra-TTS (0.3B params, ~680 MB Metal Q8 / ~1.75 GB ONNX, 16 languages, 8 voices, 12 speaking styles, raw-text reading)
+    /// Libra-TTS (0.3B params, ~680 MB GPU Q8 / ~1.75 GB ONNX, 16 languages, 8 voices, 12 speaking styles, raw-text reading)
     Libra,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum ExecDevice {
-    /// Automatically pick the fastest backend (Candle Metal GPU for Libra on macOS, ONNX CPU elsewhere)
+    /// Automatically pick the fastest backend (Candle CUDA/Metal GPU for Libra when available, ONNX CPU elsewhere)
     Auto,
     /// Apple Metal GPU via Candle (macOS Libra-TTS, ~680 MB Q8_0 GGUF + F16 codec)
     Metal,
+    /// NVIDIA CUDA GPU via Candle (Libra-TTS, ~680 MB Q8_0 GGUF + F16 codec; build with --features cuda)
+    Cuda,
     /// ONNX Runtime CPU (Arm KleidiAI SME2 / NEON / AVX2)
     Cpu,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum QuantMode {
-    /// INT8 block quantization (Q8_0 GGUF, ~325 MB, fastest Metal GEMV decode — default)
+    /// INT8 block quantization (Q8_0 GGUF, ~325 MB, fastest GPU GEMV decode — default)
     Q8,
-    /// Full BF16 safetensors (614 MB)
+    /// Full BF16 safetensors (614 MB; requires Apple Silicon Metal or NVIDIA Ampere+ SM 8.0)
     Bf16,
 }
 
@@ -70,7 +78,7 @@ enum DownloadTarget {
     Mini,
     /// Kokoro-82M v1.0 (~98 MB Q8 + starter EN+ES voices)
     Kokoro,
-    /// Libra-TTS (~680 MB Metal Q8 on macOS / ~1.75 GB ONNX, 16 languages)
+    /// Libra-TTS (~680 MB GPU Q8 on Metal/CUDA / ~1.75 GB ONNX CPU, 16 languages)
     Libra,
     /// Both Nano and Pico (~43 MB total)
     Both,
@@ -107,7 +115,7 @@ enum Command {
 #[command(
     name = "tiny-voicebox",
     version,
-    about = "Offline TTS CLI powered by Kitten-TTS 2 (Pico/Nano/Mini), Kokoro-82M, and Libra-TTS 0.3B (Rust + ONNX / Apple Metal)"
+    about = "Offline TTS CLI powered by Kitten-TTS 2 (Pico/Nano/Mini), Kokoro-82M, and Libra-TTS 0.3B (Rust + ONNX / Metal / CUDA)"
 )]
 struct Args {
     #[command(subcommand)]
@@ -157,11 +165,15 @@ struct Args {
     #[arg(long, default_value_t = 0)]
     seed: u32,
 
-    /// Execution backend: auto (Metal for Libra on macOS, CPU elsewhere), metal, or cpu
+    /// Execution backend: auto (CUDA/Metal GPU for Libra when available, CPU elsewhere), cuda, metal, or cpu
     #[arg(long, value_enum, global = true, env = "TINY_VOICEBOX_DEVICE", default_value_t = ExecDevice::Auto)]
     device: ExecDevice,
 
-    /// Weight quantization for Libra-TTS Metal backend: q8 (INT8 Q8_0 GGUF, default) or bf16
+    /// CUDA GPU device index (default: 0; also respects CUDA_VISIBLE_DEVICES)
+    #[arg(long, global = true, env = "TINY_VOICEBOX_GPU", default_value_t = 0)]
+    gpu: usize,
+
+    /// Weight quantization for Libra-TTS GPU backend (Metal/CUDA): q8 (INT8 Q8_0 GGUF, default) or bf16
     #[arg(long, value_enum, global = true, env = "TINY_VOICEBOX_QUANT", default_value_t = QuantMode::Q8)]
     quant: QuantMode,
 
@@ -201,7 +213,7 @@ fn resolve_or_bootstrap_dir(
             return Ok(p);
         }
         if offline {
-            let dl_flag = if family.starts_with("libra-metal") {
+            let dl_flag = if family.starts_with("libra-") {
                 "libra"
             } else {
                 family
@@ -236,7 +248,7 @@ fn resolve_or_bootstrap_dir(
     }
 
     if offline {
-        let dl_flag = if family.starts_with("libra-metal") {
+        let dl_flag = if family.starts_with("libra-") {
             "libra"
         } else {
             family
@@ -299,8 +311,8 @@ enum Engine {
     Kitten(KittenEngine),
     Kokoro(KokoroEngine),
     Libra(Box<LibraEngine>),
-    #[cfg(target_os = "macos")]
-    LibraMetal(Box<LibraMetalEngine>),
+    #[cfg(any(target_os = "macos", feature = "cuda"))]
+    LibraGpu(Box<LibraGpuEngine>),
 }
 
 impl Engine {
@@ -309,8 +321,8 @@ impl Engine {
             Engine::Kitten(e) => e.cfg.sample_rate,
             Engine::Kokoro(_) => KOKORO_SAMPLE_RATE,
             Engine::Libra(e) => e.cfg.sample_rate,
-            #[cfg(target_os = "macos")]
-            Engine::LibraMetal(e) => e.cfg.sample_rate,
+            #[cfg(any(target_os = "macos", feature = "cuda"))]
+            Engine::LibraGpu(e) => e.cfg.sample_rate,
         }
     }
 
@@ -319,8 +331,8 @@ impl Engine {
             Engine::Kitten(e) => e.active_lang(),
             Engine::Kokoro(e) => e.active_lang(),
             Engine::Libra(e) => e.active_lang(),
-            #[cfg(target_os = "macos")]
-            Engine::LibraMetal(e) => e.active_lang(),
+            #[cfg(any(target_os = "macos", feature = "cuda"))]
+            Engine::LibraGpu(e) => e.active_lang(),
         }
     }
 
@@ -329,8 +341,8 @@ impl Engine {
             Engine::Kitten(e) => e.active_voice(),
             Engine::Kokoro(e) => e.active_voice(),
             Engine::Libra(e) => e.active_voice(),
-            #[cfg(target_os = "macos")]
-            Engine::LibraMetal(e) => e.active_voice(),
+            #[cfg(any(target_os = "macos", feature = "cuda"))]
+            Engine::LibraGpu(e) => e.active_voice(),
         }
     }
 
@@ -339,26 +351,104 @@ impl Engine {
             Engine::Kitten(e) => e.synthesize(text, speed),
             Engine::Kokoro(e) => e.synthesize(text, speed),
             Engine::Libra(e) => e.synthesize(text),
-            #[cfg(target_os = "macos")]
-            Engine::LibraMetal(e) => e.synthesize(text),
+            #[cfg(any(target_os = "macos", feature = "cuda"))]
+            Engine::LibraGpu(e) => e.synthesize(text),
         }
     }
 }
 
-fn use_libra_metal(device: ExecDevice) -> Result<bool> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LibraBackendChoice {
+    Cpu,
+    #[cfg(feature = "ort-cuda")]
+    OrtCuda { device_id: usize },
+    #[cfg(any(target_os = "macos", feature = "cuda"))]
+    CandleGpu(LibraGpuBackend),
+}
+
+impl LibraBackendChoice {
+    fn is_candle_gpu(&self) -> bool {
+        #[cfg(any(target_os = "macos", feature = "cuda"))]
+        {
+            matches!(self, Self::CandleGpu(_))
+        }
+        #[cfg(not(any(target_os = "macos", feature = "cuda")))]
+        {
+            false
+        }
+    }
+}
+
+fn resolve_libra_backend(device: ExecDevice, gpu_id: usize) -> Result<LibraBackendChoice> {
+    let _ = gpu_id;
     match device {
-        ExecDevice::Cpu => Ok(false),
+        ExecDevice::Cpu => Ok(LibraBackendChoice::Cpu),
         ExecDevice::Metal => {
             #[cfg(target_os = "macos")]
             {
-                Ok(true)
+                Ok(LibraBackendChoice::CandleGpu(LibraGpuBackend::Metal))
             }
             #[cfg(not(target_os = "macos"))]
             {
                 bail!("--device metal is only supported on macOS");
             }
         }
-        ExecDevice::Auto => Ok(cfg!(target_os = "macos")),
+        ExecDevice::Cuda => {
+            #[cfg(feature = "cuda")]
+            {
+                Ok(LibraBackendChoice::CandleGpu(LibraGpuBackend::Cuda {
+                    device_id: gpu_id,
+                }))
+            }
+            #[cfg(all(not(feature = "cuda"), feature = "ort-cuda"))]
+            {
+                Ok(LibraBackendChoice::OrtCuda { device_id: gpu_id })
+            }
+            #[cfg(all(not(feature = "cuda"), not(feature = "ort-cuda")))]
+            {
+                bail!(
+                    "--device cuda requires building with CUDA support: `cargo build --release --features cuda --manifest-path tiny-voicebox/Cargo.toml`"
+                );
+            }
+        }
+        ExecDevice::Auto => {
+            #[cfg(feature = "cuda")]
+            if crate::libra_cuda_kernels::cuda_device_available(gpu_id) {
+                return Ok(LibraBackendChoice::CandleGpu(LibraGpuBackend::Cuda {
+                    device_id: gpu_id,
+                }));
+            }
+            #[cfg(target_os = "macos")]
+            {
+                Ok(LibraBackendChoice::CandleGpu(LibraGpuBackend::Metal))
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                Ok(LibraBackendChoice::Cpu)
+            }
+        }
+    }
+}
+
+fn resolve_ort_cuda_device(device: ExecDevice, gpu_id: usize) -> Result<Option<usize>> {
+    match device {
+        ExecDevice::Metal => bail!(
+            "--device metal is supported for --model libra (Kitten and Kokoro run on ONNX CPU)"
+        ),
+        ExecDevice::Cuda => {
+            #[cfg(feature = "ort-cuda")]
+            {
+                Ok(Some(gpu_id))
+            }
+            #[cfg(not(feature = "ort-cuda"))]
+            {
+                let _ = gpu_id;
+                bail!(
+                    "--device cuda for Kitten/Kokoro requires building with `--features ort-cuda` (Kitten and Kokoro already run fast on ONNX CPU; `--features cuda` accelerates Libra-TTS)"
+                );
+            }
+        }
+        ExecDevice::Auto | ExecDevice::Cpu => Ok(None),
     }
 }
 
@@ -368,11 +458,16 @@ fn main() -> Result<()> {
     if let Some(cmd) = args.command {
         match cmd {
             Command::Download { size, dir } => {
-                let libra_fam = if use_libra_metal(args.device)? {
+                let libra_backend = if matches!(size, DownloadTarget::Libra) {
+                    resolve_libra_backend(args.device, args.gpu)?
+                } else {
+                    LibraBackendChoice::Cpu
+                };
+                let libra_fam = if libra_backend.is_candle_gpu() {
                     if args.quant == QuantMode::Bf16 {
-                        "libra-metal-bf16"
+                        "libra-gpu-bf16"
                     } else {
-                        "libra-metal"
+                        "libra-gpu"
                     }
                 } else {
                     "libra"
@@ -395,8 +490,8 @@ fn main() -> Result<()> {
                         None => default_model_dir(fam)?,
                     };
                     ensure_model_downloaded(fam, &target, args.quiet)?;
-                    #[cfg(target_os = "macos")]
-                    if fam == "libra-metal" && !target.join(LIBRA_Q8_FILENAME).is_file() {
+                    #[cfg(any(target_os = "macos", feature = "cuda"))]
+                    if fam == "libra-gpu" && !target.join(LIBRA_Q8_FILENAME).is_file() {
                         quantize_libra_to_q8(&target, true, args.quiet)?;
                     }
                     println!("Ready: {} in {}", model_folder_name(fam), target.display());
@@ -419,37 +514,62 @@ fn main() -> Result<()> {
         }
     }
 
-    if args.device == ExecDevice::Metal && args.size != ModelSize::Libra {
-        bail!(
-            "--device metal is supported for --model libra (Kitten and Kokoro run on ONNX CPU with Arm KleidiAI SME2)"
-        );
-    }
-    let libra_metal = args.size == ModelSize::Libra && use_libra_metal(args.device)?;
+    let libra_backend = if args.size == ModelSize::Libra {
+        resolve_libra_backend(args.device, args.gpu)?
+    } else {
+        LibraBackendChoice::Cpu
+    };
+    let ort_cuda_dev = if args.size != ModelSize::Libra {
+        resolve_ort_cuda_device(args.device, args.gpu)?
+    } else {
+        #[cfg(feature = "ort-cuda")]
+        {
+            match libra_backend {
+                LibraBackendChoice::OrtCuda { device_id } => Some(device_id),
+                _ => None,
+            }
+        }
+        #[cfg(not(feature = "ort-cuda"))]
+        {
+            None
+        }
+    };
+
     let family = match args.size {
         ModelSize::Nano => "nano",
         ModelSize::Pico => "pico",
         ModelSize::Mini => "mini",
         ModelSize::Kokoro => "kokoro",
         ModelSize::Libra => {
-            if libra_metal {
+            if libra_backend.is_candle_gpu() {
                 if args.quant == QuantMode::Bf16 {
-                    "libra-metal-bf16"
+                    "libra-gpu-bf16"
                 } else {
-                    "libra-metal"
+                    "libra-gpu"
                 }
             } else {
                 "libra"
             }
         }
     };
-    let model_label = if libra_metal {
-        if args.quant == QuantMode::Bf16 {
-            "libra-metal-bf16".to_string()
-        } else {
-            "libra-metal-q8".to_string()
+    let model_label = match libra_backend {
+        #[cfg(any(target_os = "macos", feature = "cuda"))]
+        LibraBackendChoice::CandleGpu(b) if args.size == ModelSize::Libra => {
+            let q = if args.quant == QuantMode::Bf16 { "bf16" } else { "q8" };
+            format!("libra-{}-{q}", b.label())
         }
-    } else {
-        model_folder_name(family)
+        #[cfg(feature = "ort-cuda")]
+        LibraBackendChoice::OrtCuda { .. } if args.size == ModelSize::Libra => {
+            "libra-ort-cuda".to_string()
+        }
+        _ => {
+            let base = model_folder_name(family);
+            if ort_cuda_dev.is_some() {
+                format!("{base}-cuda")
+            } else {
+                base
+            }
+        }
     };
     let model_dir =
         resolve_or_bootstrap_dir(args.model_dir.clone(), family, args.offline, args.quiet)?;
@@ -525,14 +645,14 @@ fn main() -> Result<()> {
                     "note: --speed is ignored by Libra-TTS (use --style <STYLE> --pace slow|fast)"
                 );
             }
-            if libra_metal {
-                #[cfg(target_os = "macos")]
-                {
+            match libra_backend {
+                #[cfg(any(target_os = "macos", feature = "cuda"))]
+                LibraBackendChoice::CandleGpu(gpu_backend) => {
                     let quant = match args.quant {
                         QuantMode::Q8 => LibraQuant::Q8,
                         QuantMode::Bf16 => LibraQuant::Bf16,
                     };
-                    Engine::LibraMetal(Box::new(LibraMetalEngine::load(
+                    Engine::LibraGpu(Box::new(LibraGpuEngine::load(
                         &model_dir,
                         args.voice.as_deref(),
                         &args.lang,
@@ -540,16 +660,12 @@ fn main() -> Result<()> {
                         args.pace.as_deref(),
                         args.seed,
                         args.lexicon.as_deref(),
+                        gpu_backend,
                         quant,
                         args.quiet,
                     )?))
                 }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    unreachable!()
-                }
-            } else {
-                Engine::Libra(Box::new(LibraEngine::load(
+                _ => Engine::Libra(Box::new(LibraEngine::load(
                     &model_dir,
                     args.voice.as_deref(),
                     &args.lang,
@@ -557,8 +673,9 @@ fn main() -> Result<()> {
                     args.pace.as_deref(),
                     args.seed,
                     args.lexicon.as_deref(),
+                    ort_cuda_dev,
                     args.quiet,
-                )?))
+                )?)),
             }
         }
         ModelSize::Kokoro => {
@@ -574,6 +691,7 @@ fn main() -> Result<()> {
                 args.voice.as_deref(),
                 resolved_lang.as_deref(),
                 args.lexicon.as_deref(),
+                ort_cuda_dev,
                 args.offline,
                 args.quiet,
             )?)
@@ -587,6 +705,7 @@ fn main() -> Result<()> {
                 args.voice.as_deref(),
                 resolved_lang.as_deref(),
                 args.lexicon.as_deref(),
+                ort_cuda_dev,
             )?)
         }
     };

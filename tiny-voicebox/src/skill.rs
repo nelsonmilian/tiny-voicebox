@@ -19,17 +19,18 @@ description: Use the offline `tiny-voicebox` Rust CLI (powered by Apache 2.0 Kit
 | `nano` *(default)* | 17M INT4 | ~28 MB | Fast everyday speech | 10 EN + 4 ES |
 | `mini` | 82M INT8 | ~96 MB | High-fidelity Kitten-TTS 2 | 11 EN + 13 ES |
 | `kokoro` | 82M Q8 | ~98 MB | Studio-grade narration (Kokoro-82M v1.0) | 28 EN (US/UK) + 3 ES |
-| `libra` | 0.3B Q8/FP32 | ~680 MB (Mac Metal Q8) / ~1.75 GB (CPU ONNX) | Expressive 16-language LLM TTS (Libra-TTS) | 8 voices, 16 langs, 12 styles + tags |
+| `libra` | 0.3B Q8/FP32 | ~680 MB (Metal/CUDA Q8) / ~1.75 GB (CPU ONNX) | Expressive 16-language LLM TTS (Libra-TTS) | 8 voices, 16 langs, 12 styles + tags |
 
 ## Quick Usage
 
 ```bash
-# Expressive 16-language narration with Libra-TTS (uses Candle Metal GPU automatically on macOS, ONNX CPU elsewhere)
+# Expressive 16-language narration with Libra-TTS (uses Metal on macOS, CUDA when built with --features cuda, ONNX CPU elsewhere)
 tiny-voicebox --model libra -v nina --style documentary --play "Before you touch a single formula, ask why GPT was invented."
 tiny-voicebox --model libra -v jon --style warm --pace slow -o story.wav "He paused <short pause> and smiled <chuckle>."
 tiny-voicebox --model libra -v sofia -l es --play "Hola, esta es una prueba en español con Libra."
-# Force BF16 on Metal or ONNX CPU on macOS if needed:
-tiny-voicebox --model libra --quant bf16 -v nina -o out.wav "Running Libra Metal in BF16."
+# Force CUDA GPU index, BF16 weights on GPU, or ONNX CPU if needed:
+tiny-voicebox --model libra --device cuda --gpu 0 -v nina -o out.wav "Running Libra on CUDA Q8."
+tiny-voicebox --model libra --quant bf16 -v nina -o out.wav "Running Libra GPU in BF16."
 tiny-voicebox --model libra --device cpu -v nina -o out.wav "Running Libra on CPU ONNX."
 
 # Studio-grade narration with Kokoro-82M (auto-downloads on first run)
@@ -60,7 +61,7 @@ tiny-voicebox download --size all
 
 ## Highlighted Voices & Controls
 
-- **Libra-TTS (`--model libra`, 0.3B Q8 Metal / ONNX):**
+- **Libra-TTS (`--model libra`, 0.3B Q8 Metal/CUDA / ONNX):**
   - Voices: `nina` *(default, F)*, `sofia` (F), `aliya` (F), `maya` (F), `omar` (M), `jon` (M), `bob` (M), `sam` (M)
   - Languages (16): `en`, `de`, `fr`, `es`, `it`, `pt`, `ru`, `ja`, `ko`, `zh`, `hi`, `pa`, `ar`, `id`, `bn`, `ur` (`auto` detects script; pass `-l` for non-English Latin languages)
   - Styles (`--style`): `warm`, `cheerful`, `excited`, `sad`, `frightened`, `calm`, `serious`, `wry`, `tender`, `whispering`, `dramatic`, `documentary` (+ optional `--pace slow|fast` with `--style`, deterministic `--seed <N>`, and inline tags like `<laugh>`, `<sigh>`, `<short pause>`)

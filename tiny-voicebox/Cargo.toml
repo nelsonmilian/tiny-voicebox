@@ -5,8 +5,15 @@ edition = "2021"
 license = "Apache-2.0"
 description = "Offline TTS CLI in Rust powered by Kitten-TTS 2 (Pico/Nano/Mini), Kokoro-82M, and Libra-TTS 0.3B"
 
+[features]
+default = []
+cuda = ["dep:candle-core", "dep:candle-nn", "candle-core/cuda", "candle-nn/cuda"]
+ort-cuda = ["ort/cuda", "ort/copy-dylibs"]
+
 [dependencies]
 anyhow = "1.0"
+candle-core = { version = "0.11", optional = true }
+candle-nn = { version = "0.11", optional = true }
 clap = { version = "4.5", features = ["derive", "env"] }
 hmac-sha256 = "1.1"
 ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-native"] }

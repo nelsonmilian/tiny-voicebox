@@ -167,6 +167,7 @@ impl KokoroEngine {
         voice: Option<&str>,
         lang: Option<&str>,
         lexicon: Option<&Path>,
+        cuda_device_id: Option<usize>,
         offline: bool,
         quiet: bool,
     ) -> Result<Self> {
@@ -210,12 +211,24 @@ impl KokoroEngine {
         let env = ort::init()
             .build()
             .map_err(|e| anyhow!("Failed to initialize ONNX Runtime environment: {e}"))?;
-        let session = Session::builder(&env)
+        let mut builder = Session::builder(&env)
             .map_err(|e| anyhow!("Failed to create ONNX Runtime session builder: {e}"))?
             .with_optimization_level(ort::session::builder::GraphOptimizationLevel::Level1)
             .map_err(|e| anyhow!("Failed to configure ONNX optimization level: {e}"))?
             .with_intra_threads(threads)
-            .map_err(|e| anyhow!("Failed to configure ONNX intra-op threads: {e}"))?
+            .map_err(|e| anyhow!("Failed to configure ONNX intra-op threads: {e}"))?;
+        #[cfg(feature = "ort-cuda")]
+        if let Some(gpu_id) = cuda_device_id {
+            builder = builder
+                .with_execution_providers([ort::ep::CUDA::default()
+                    .with_device_id(gpu_id as i32)
+                    .build()
+                    .error_on_failure()])
+                .map_err(|e| anyhow!("Failed to enable ONNX Runtime CUDA EP (GPU {gpu_id}): {e}"))?;
+        }
+        #[cfg(not(feature = "ort-cuda"))]
+        let _ = cuda_device_id;
+        let session = builder
             .commit_from_file(&onnx_path)
             .map_err(|e| anyhow!("Failed to load Kokoro ONNX graph {}: {e}", onnx_path.display()))?;
 

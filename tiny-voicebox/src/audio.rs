@@ -82,7 +82,9 @@ pub fn play_wav_file(path: &Path) -> Result<()> {
 
     #[cfg(target_os = "linux")]
     {
+        use std::process::Stdio;
         for (bin, args) in [
+            ("pw-play", vec![path.as_os_str()]),
             ("paplay", vec![path.as_os_str()]),
             ("aplay", vec!["-q".as_ref(), path.as_os_str()]),
             (
@@ -96,13 +98,18 @@ pub fn play_wav_file(path: &Path) -> Result<()> {
                 ],
             ),
         ] {
-            if let Ok(status) = Command::new(bin).args(&args).status() {
+            if let Ok(status) = Command::new(bin)
+                .args(&args)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+            {
                 if status.success() {
                     return Ok(());
                 }
             }
         }
-        bail!("Could not play audio: install `paplay`, `aplay`, or `ffplay`");
+        bail!("Could not play audio: install `pw-play`, `paplay`, `aplay`, or `ffplay`");
     }
 
     #[cfg(target_os = "windows")]

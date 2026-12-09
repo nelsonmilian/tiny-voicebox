@@ -108,3 +108,46 @@ fn synthesize_nano_and_pico_en_es() {
         }
     }
 }
+
+#[test]
+fn help_lists_cuda_device_and_gpu_flags() {
+    let out = Command::new(bin())
+        .arg("--help")
+        .output()
+        .expect("run tiny-voicebox --help");
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("--device"));
+    assert!(stdout.contains("cuda"));
+    assert!(stdout.contains("--gpu"));
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn metal_device_rejected_outside_macos() {
+    let out = Command::new(bin())
+        .args(["--offline", "--model", "libra", "--device", "metal", "hello"])
+        .output()
+        .expect("run tiny-voicebox --device metal");
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("only supported on macOS"),
+        "unexpected stderr: {stderr}"
+    );
+}
+
+#[cfg(all(not(feature = "cuda"), not(feature = "ort-cuda")))]
+#[test]
+fn cuda_device_hints_feature_flag_when_not_compiled() {
+    let out = Command::new(bin())
+        .args(["--offline", "--model", "libra", "--device", "cuda", "hello"])
+        .output()
+        .expect("run tiny-voicebox --device cuda");
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--features cuda"),
+        "unexpected stderr: {stderr}"
+    );
+}

@@ -137,6 +137,7 @@ pub struct LibraConfig {
     pub paces: HashMap<String, String>,
     #[serde(default)]
     pub tags: Vec<String>,
+    #[allow(dead_code)]
     pub codec: LibraCodecConfig,
 }
 
@@ -1199,7 +1200,7 @@ fn hash_uniform_one(base: u32, tok: u32) -> f32 {
 
 /// Generate `[n_groups * n_tok]` deterministic Gumbel noise draws for groups
 /// `start_group .. start_group + n_groups`, capped at `1e30` so `u == 1.0` never produces NaN.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", feature = "cuda"))]
 pub(crate) fn gumbel_noise_groups(
     seed: u32,
     frame: u32,
@@ -1474,6 +1475,7 @@ impl LibraEngine {
         pace: Option<&str>,
         seed: u32,
         lexicon: Option<&Path>,
+        cuda_device_id: Option<usize>,
         quiet: bool,
     ) -> Result<Self> {
         let cfg = LibraConfig::load(dir)?;
@@ -1503,7 +1505,7 @@ impl LibraEngine {
 
         let load_session = |name: &str| -> Result<Session> {
             let path = dir.join("onnx").join(name);
-            Session::builder(&env)
+            let mut builder = Session::builder(&env)
                 .map_err(|e| anyhow!("Failed to create ONNX Runtime session builder: {e}"))?
                 .with_optimization_level(GraphOptimizationLevel::Level3)
                 .map_err(|e| anyhow!("Failed to configure ONNX optimization level: {e}"))?
@@ -1511,7 +1513,19 @@ impl LibraEngine {
                 .map_err(|e| anyhow!("Failed to configure ONNX intra-op threads: {e}"))?
                 // Alternating talker / predictor / decoder every few ms: spinning pools fight for cores (~1.5x slower).
                 .with_intra_op_spinning(false)
-                .map_err(|e| anyhow!("Failed to disable ONNX intra-op spinning: {e}"))?
+                .map_err(|e| anyhow!("Failed to disable ONNX intra-op spinning: {e}"))?;
+            #[cfg(feature = "ort-cuda")]
+            if let Some(gpu_id) = cuda_device_id {
+                builder = builder
+                    .with_execution_providers([ort::ep::CUDA::default()
+                        .with_device_id(gpu_id as i32)
+                        .build()
+                        .error_on_failure()])
+                    .map_err(|e| anyhow!("Failed to enable ONNX Runtime CUDA EP (GPU {gpu_id}): {e}"))?;
+            }
+            #[cfg(not(feature = "ort-cuda"))]
+            let _ = cuda_device_id;
+            builder
                 .commit_from_file(&path)
                 .map_err(|e| anyhow!("Failed to load Libra ONNX graph {}: {e}", path.display()))
         };

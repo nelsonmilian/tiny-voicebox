@@ -1,9 +1,9 @@
 [package]
 name = "tiny-voicebox"
-version = "0.2.0"
+version = "0.4.0"
 edition = "2021"
 license = "Apache-2.0"
-description = "Tiny, ultra-low-RAM offline English & Spanish TTS CLI in Rust powered by Kitten-TTS 2 (Nano 17M / Pico 7.2M)"
+description = "Offline TTS CLI in Rust powered by Kitten-TTS 2 (Pico/Nano/Mini), Kokoro-82M, and Libra-TTS 0.3B"
 
 [dependencies]
 anyhow = "1.0"
@@ -15,6 +15,12 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 unicode-normalization = "0.1"
 ureq = { version = "3", default-features = false, features = ["native-tls"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+candle-core = { version = "0.11", features = ["metal"] }
+candle-metal-kernels = "0.11.1"
+candle-nn = { version = "0.11", features = ["metal"] }
+objc2-metal = { version = "0.3.2", features = ["block2"] }
 
 [profile.release]
 opt-level = 3

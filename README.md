@@ -1,17 +1,20 @@
 # tiny-voicebox
 
-`tiny-voicebox` is a tiny, self-bootstrapping, ultra-low-memory, offline English & Spanish text-to-speech CLI written in Rust (zero Python, zero PyTorch, zero espeak-ng), powered by Apache 2.0 [Kitten-TTS 2 Nano](https://huggingface.co/KittenML/kitten-tts-2-nano) (17M) and [Kitten-TTS 2 Pico](https://huggingface.co/KittenML/kitten-tts-2-pico) (7.2M) via ONNX Runtime (`ort`).
+`tiny-voicebox` is a self-bootstrapping, offline text-to-speech CLI written in Rust (zero Python, zero PyTorch, zero espeak-ng), powered by Apache 2.0 [Kitten-TTS 2](https://huggingface.co/KittenML) (Pico 7.2M, Nano 17M, Mini 82M), [Kokoro-82M v1.0](https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX), and [Libra-TTS 0.3B](https://huggingface.co/Ekam/Libra-TTS) via ONNX Runtime (`ort`) and Apple Metal (`candle` on macOS).
 
-## Model Sizes
+## Models
 
-| Size (`--size`) | Params | Disk (EN + ES INT4) | Peak RSS (EN / ES) | Speed (M4 CPU) | Voices |
-| --- | :---: | :---: | :---: | :---: | --- |
-| `nano` *(default)* | 17M | ~28 MB | ~120 MB / 100 MB | ~5.3x RT | 10 EN (`eleanor`, `martha`, `serena`, `iris`, `grace`, `edith`, `otis`, `vincent`, `max`, `danny`) + 4 ES (`sofia`, `elena`, `pablo`, `mateo`) |
-| `pico` | 7.2M | ~15 MB | ~92 MB / 80 MB | ~8.6x RT | 4 EN (`eleanor`, `edith`, `otis`, `frank`) + 4 ES (`sofia`, `elena`, `pablo`, `mateo`) |
+| Model (`--model` / `-s`) | Params | Disk | Quality & Role | Voices & Languages |
+| --- | :---: | :---: | --- | --- |
+| `pico` | 7.2M INT4 | ~15 MB | Ultra-tiny & fastest | 4 EN + 4 ES |
+| `nano` *(default)* | 17M INT4 | ~28 MB | Fast everyday speech | 10 EN + 4 ES |
+| `mini` | 82M INT8 | ~96 MB | High-fidelity Kitten-TTS 2 | 11 EN + 13 ES |
+| `kokoro` | 82M Q8 | ~98 MB | Studio-grade narration (Kokoro-82M v1.0) | 28 EN (US/UK) + 3 ES |
+| `libra` | 0.3B Q8/FP32 | ~680 MB (Mac Metal Q8) / ~1.75 GB (ONNX) | Expressive 16-language raw-text LLM TTS (Libra-TTS) | 8 voices, 16 langs, 12 styles + tags |
 
 ## Quick Start
 
-`tiny-voicebox` is **self-bootstrapping**: on first run, if the requested model isn't found locally, it automatically downloads and SHA-256-verifies the Apache 2.0 Kitten-TTS 2 INT4 weights into `~/.local/share/tiny-voicebox/kitten-{nano,pico}` (pass `--offline` to disable auto-download).
+`tiny-voicebox` is **self-bootstrapping**: on first run, if the requested model isn't found locally, it automatically downloads and SHA-256-verifies the Apache 2.0 weights into `~/.local/share/tiny-voicebox/` (pass `--offline` to disable auto-download).
 
 ```bash
 # 1. Build standalone Rust release binary
@@ -20,39 +23,52 @@ cargo build --release --manifest-path tiny-voicebox/Cargo.toml
 # 2. Install to ~/.local/bin/tiny-voicebox + ~/.agents/skills/tiny-voicebox/SKILL.md
 ./scripts/install.sh
 
-# Optional: pre-fetch both Nano (~28 MB) and Pico (~15 MB) explicitly
-tiny-voicebox download --size both
+# Optional: pre-fetch models explicitly
+tiny-voicebox download --size libra
+tiny-voicebox download --size kokoro
+tiny-voicebox download --size mini
+tiny-voicebox download --size all
 ```
 
 ## Usage
 
 ```bash
-# Speak directly through the system speakers (default: Nano 17M)
-tiny-voicebox --play "Some days, the smallest moments are the ones we remember."
+# Expressive 16-language narration with Libra-TTS (0.3B: Candle Metal GPU on macOS, ONNX CPU elsewhere)
+tiny-voicebox --model libra -v nina --style documentary --play "Before you touch a single formula, ask why GPT was invented."
+tiny-voicebox --model libra -v jon --style warm --pace slow -o story.wav "He paused <short pause> and smiled <chuckle>."
+tiny-voicebox --model libra -v sofia -l es --play "Hola, esta es una prueba en español con Libra."
+# Force BF16 on Metal or CPU ONNX backend on macOS if desired:
+tiny-voicebox --model libra --quant bf16 -v nina -o out.wav "Running Libra Metal in BF16."
+tiny-voicebox --model libra --device cpu -v nina -o out.wav "Running Libra on CPU ONNX."
 
-# Switch to 7.2M Pico (4 MB per language, ~80-92 MB RAM)
+# Studio-grade narration with Kokoro-82M (default EN voice: af_heart; male: am_michael, bm_george)
+tiny-voicebox --model kokoro -v am_michael --play "Before you touch a single formula, ask why GPT was invented."
+tiny-voicebox --model kokoro -v af_bella -o intro.wav "Kokoro 82M runs completely offline in pure Rust."
+
+# High-fidelity Kitten-TTS 2 Mini (82M INT8)
+tiny-voicebox --model mini -v danny --play "Kitten Mini adds five times the parameters at 8-bit precision."
+
+# Lightweight Nano (default) or ultra-tiny Pico
+tiny-voicebox --play "Some days, the smallest moments are the ones we remember."
 tiny-voicebox --size pico --play "Running on seven million parameters completely offline."
 
-# Spanish (auto-detected from Spanish accents/punctuation or Spanish voice name, or pass -l es)
-tiny-voicebox -v sofia --play "Hola, ¿qué tal? Hoy hace un día maravilloso para caminar."
-tiny-voicebox --size pico -v pablo -l es -o hola.wav "Buenos días desde Tiny Voicebox."
+# Spanish (auto-detected or pass -l es)
+tiny-voicebox --model kokoro -v ef_dora --play "Hola, ¿qué tal? Hoy hace un día maravilloso."
+tiny-voicebox --model mini -v lucia -l es -o hola.wav "Buenos días desde Tiny Voicebox."
 
-# Save 24 kHz 16-bit PCM WAV with custom voice and speed
-tiny-voicebox "The quick brown fox jumps over 42 lazy dogs." -v otis --speed 1.1 -o fox.wav
+# Custom pronunciation overrides ({"word": "Misaki IPA"})
+tiny-voicebox --model kokoro --lexicon custom.json -o out.wav "Custom technical names pronounce cleanly."
 
-# Pipe stdin or read from a file
-cat notes.txt | tiny-voicebox -v eleanor -o notes.wav
-tiny-voicebox --file script.txt --play
-
-# List installed languages & voices, benchmark, or install agent SKILL.md
-tiny-voicebox --list
-tiny-voicebox --size pico --list
-tiny-voicebox --benchmark 5 "Some days, the smallest moments are the ones we remember."
+# List voices, benchmark, or install agent SKILL.md
+tiny-voicebox --model libra --list
+tiny-voicebox --model kokoro --list
+tiny-voicebox --model mini --list
+tiny-voicebox --model kokoro --benchmark 3 "Some days, the smallest moments are the ones we remember."
 tiny-voicebox skill --install --global
 ```
 
 ## License & Attribution
 
 - **License:** [Apache 2.0](LICENSE)
-- **Models:** [KittenML/kitten-tts-2-nano](https://huggingface.co/KittenML/kitten-tts-2-nano) & [KittenML/kitten-tts-2-pico](https://huggingface.co/KittenML/kitten-tts-2-pico) (Apache 2.0)
-- **Runtime:** [ort](https://github.com/pykeio/ort) (ONNX Runtime for Rust)
+- **Models:** [KittenML/kitten-tts-2-{pico,nano,mini}](https://huggingface.co/KittenML), [onnx-community/Kokoro-82M-v1.0-ONNX](https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX), & [Ekam/Libra-TTS](https://huggingface.co/Ekam/Libra-TTS) (Apache 2.0)
+- **Runtime:** [ort](https://github.com/pykeio/ort) (ONNX Runtime for Rust) & [candle](https://github.com/huggingface/candle) (Metal GPU on macOS)

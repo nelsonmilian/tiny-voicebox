@@ -6,60 +6,72 @@ use anyhow::{Context, Result};
 
 pub const SKILL_MD: &str = r#"---
 name: tiny-voicebox
-description: Use the offline `tiny-voicebox` Rust CLI (powered by Apache 2.0 Kitten-TTS 2 Nano 17M & Pico 7.2M) to synthesize fast, ultra-low-memory English & Spanish speech to WAV files or direct speaker playback.
+description: Use the offline `tiny-voicebox` Rust CLI (powered by Apache 2.0 Kitten-TTS 2 Pico/Nano/Mini, Kokoro-82M & Libra-TTS 0.3B) to synthesize fast, crisp offline speech to WAV files or direct speaker playback.
 ---
 
 # tiny-voicebox
 
-`tiny-voicebox` is a tiny, self-bootstrapping, offline English & Spanish text-to-speech CLI written in Rust (ONNX Runtime + native Rust EN/ES phonemizer, zero Python/PyTorch/espeak dependencies), powered by Apache 2.0 [Kitten-TTS 2 Nano](https://huggingface.co/KittenML/kitten-tts-2-nano) (17M) and [Pico](https://huggingface.co/KittenML/kitten-tts-2-pico) (7.2M).
+`tiny-voicebox` is a self-bootstrapping, offline text-to-speech CLI written in Rust (ONNX Runtime + native Rust phonemizers & BPE tokenizer, zero Python/PyTorch/espeak dependencies), supporting five Apache 2.0 model tiers:
 
-| Size (`--size` / `-s`) | Params | Disk (EN + ES) | Peak RAM | Voices |
-| --- | :---: | :---: | :---: | --- |
-| `nano` *(default)* | 17M | ~28 MB | ~100–120 MB | 10 EN + 4 ES |
-| `pico` | 7.2M | ~15 MB | ~80–92 MB | 4 EN + 4 ES |
+| Model (`--model` / `-s`) | Params | Disk | Quality & Role | Voices & Languages |
+| --- | :---: | :---: | --- | --- |
+| `pico` | 7.2M INT4 | ~15 MB | Ultra-tiny & fastest | 4 EN + 4 ES |
+| `nano` *(default)* | 17M INT4 | ~28 MB | Fast everyday speech | 10 EN + 4 ES |
+| `mini` | 82M INT8 | ~96 MB | High-fidelity Kitten-TTS 2 | 11 EN + 13 ES |
+| `kokoro` | 82M Q8 | ~98 MB | Studio-grade narration (Kokoro-82M v1.0) | 28 EN (US/UK) + 3 ES |
+| `libra` | 0.3B Q8/FP32 | ~680 MB (Mac Metal Q8) / ~1.75 GB (CPU ONNX) | Expressive 16-language LLM TTS (Libra-TTS) | 8 voices, 16 langs, 12 styles + tags |
 
 ## Quick Usage
 
 ```bash
-# Speak directly through the system speakers (default: Nano 17M, auto-downloads on first run)
-tiny-voicebox --play "Good morning! The build succeeded with zero warnings."
+# Expressive 16-language narration with Libra-TTS (uses Candle Metal GPU automatically on macOS, ONNX CPU elsewhere)
+tiny-voicebox --model libra -v nina --style documentary --play "Before you touch a single formula, ask why GPT was invented."
+tiny-voicebox --model libra -v jon --style warm --pace slow -o story.wav "He paused <short pause> and smiled <chuckle>."
+tiny-voicebox --model libra -v sofia -l es --play "Hola, esta es una prueba en español con Libra."
+# Force BF16 on Metal or ONNX CPU on macOS if needed:
+tiny-voicebox --model libra --quant bf16 -v nina -o out.wav "Running Libra Metal in BF16."
+tiny-voicebox --model libra --device cpu -v nina -o out.wav "Running Libra on CPU ONNX."
 
-# Ultra-tiny 7.2M Pico model (4 MB per language, ~80-92 MB RAM)
+# Studio-grade narration with Kokoro-82M (auto-downloads on first run)
+tiny-voicebox --model kokoro -v am_michael --play "Welcome! This is Kokoro 82M running offline in Rust."
+tiny-voicebox --model kokoro -v af_heart -o intro.wav "Before you touch a single formula, ask why GPT was invented."
+
+# High-fidelity Kitten-TTS 2 Mini (82M INT8)
+tiny-voicebox --model mini -v danny --play "Kitten Mini adds five times the parameters at 8-bit precision."
+
+# Fast lightweight Nano (default) or Pico
+tiny-voicebox --play "Good morning! The build succeeded with zero warnings."
 tiny-voicebox --size pico --play "Running on seven million parameters completely offline."
 
-# Spanish (auto-detected from Spanish accents/punctuation or Spanish voice name, or pass -l es)
-tiny-voicebox -v sofia --play "Hola, ¿qué tal? Hoy hace un día maravilloso."
-tiny-voicebox --size pico -v pablo -l es -o hola.wav "Buenos días desde Tiny Voicebox."
+# Custom pronunciation overrides ({"word": "IPA"})
+tiny-voicebox --model kokoro --lexicon my_terms.json -o out.wav "Custom names pronounce cleanly."
 
-# Save to 24 kHz 16-bit PCM WAV with custom voice and speed
-tiny-voicebox "The quick brown fox jumps over 42 lazy dogs." -v otis --speed 1.1 -o fox.wav
-
-# Pipe stdin or read from a file
-cat notes.txt | tiny-voicebox -v eleanor -o notes.wav
-tiny-voicebox --file script.txt --play
-
-# List installed languages and voices (auto-downloads weights on first run if missing)
-tiny-voicebox --list
-tiny-voicebox --size pico --list
+# List installed languages, voices, styles, and inline tags for any model
+tiny-voicebox --model libra --list
+tiny-voicebox --model kokoro --list
+tiny-voicebox --model mini --list
 
 # Pre-download or verify models explicitly (SHA-256 verified into ~/.local/share/tiny-voicebox/)
-tiny-voicebox download --size both
-
-# Strict offline mode (error instead of downloading if weights are absent)
-tiny-voicebox --offline --play "Offline check."
-
-# Benchmark synthesis latency & real-time factor
-tiny-voicebox --benchmark 5 "Some days, the smallest moments are the ones we remember."
+tiny-voicebox download --size libra
+tiny-voicebox download --size kokoro
+tiny-voicebox download --size mini
+tiny-voicebox download --size all
 ```
 
-## Voices
+## Highlighted Voices & Controls
 
-- **Nano (`--size nano`, default):**
-  - `en`: `eleanor`, `martha`, `serena`, `iris`, `grace`, `edith`, `otis`, `vincent`, `max`, `danny`
-  - `es`: `sofia`, `elena`, `pablo`, `mateo`
-- **Pico (`--size pico`, 7.2M):**
-  - `en`: `eleanor`, `edith`, `otis`, `frank`
-  - `es`: `sofia`, `elena`, `pablo`, `mateo`
+- **Libra-TTS (`--model libra`, 0.3B Q8 Metal / ONNX):**
+  - Voices: `nina` *(default, F)*, `sofia` (F), `aliya` (F), `maya` (F), `omar` (M), `jon` (M), `bob` (M), `sam` (M)
+  - Languages (16): `en`, `de`, `fr`, `es`, `it`, `pt`, `ru`, `ja`, `ko`, `zh`, `hi`, `pa`, `ar`, `id`, `bn`, `ur` (`auto` detects script; pass `-l` for non-English Latin languages)
+  - Styles (`--style`): `warm`, `cheerful`, `excited`, `sad`, `frightened`, `calm`, `serious`, `wry`, `tender`, `whispering`, `dramatic`, `documentary` (+ optional `--pace slow|fast` with `--style`, deterministic `--seed <N>`, and inline tags like `<laugh>`, `<sigh>`, `<short pause>`)
+- **Kokoro (`--model kokoro`, 82M Q8):**
+  - US Female: `af_heart` *(default)*, `af_bella`, `af_sarah`, `af_nova`, `af_sky`, `af_nicole`
+  - US Male: `am_michael`, `am_fenrir`, `am_adam`, `am_liam`, `am_onyx`, `am_puck`
+  - UK: `bf_emma`, `bf_alice`, `bm_george`, `bm_daniel`, `bm_fable`
+  - Spanish: `ef_dora` *(default ES)*, `em_alex`, `em_santa`
+- **Kitten Mini (`--model mini`, 82M INT8):** `eleanor`, `martha`, `serena`, `iris`, `grace`, `edith`, `diana`, `otis`, `vincent`, `max`, `danny` (`en`); `lucia`, `carmen`, `javier`, `diego` (`es`).
+- **Kitten Nano (`--size nano`):** `eleanor`, `martha`, `serena`, `iris`, `grace`, `edith`, `otis`, `vincent`, `max`, `danny` (`en`); `sofia`, `elena`, `pablo`, `mateo` (`es`).
+- **Kitten Pico (`--size pico`):** `eleanor`, `edith`, `otis`, `frank` (`en`); `sofia`, `elena`, `pablo`, `mateo` (`es`).
 "#;
 
 pub fn install_skill(base_dir: Option<PathBuf>, global: bool) -> Result<PathBuf> {

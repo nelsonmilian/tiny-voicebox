@@ -77,7 +77,7 @@ pub fn play_wav_file(path: &Path) -> Result<()> {
         if !status.success() {
             bail!("afplay exited with status {status}");
         }
-        return Ok(());
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]
@@ -118,6 +118,6 @@ pub fn play_wav_file(path: &Path) -> Result<()> {
         if !status.success() {
             bail!("PowerShell SoundPlayer exited with status {status}");
         }
-        return Ok(());
+        Ok(())
     }
 }

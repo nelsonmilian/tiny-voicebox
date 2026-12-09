@@ -63,8 +63,8 @@ impl KittenConfig {
     }
 
     pub fn onnx_path(&self, dir: &Path, lf: &KittenLangFiles) -> Option<PathBuf> {
-        // Prefer int4 (4 MB / 8.8 MB), fall back to int8
-        for pref in ["int4", "int8"] {
+        // Prefer int8 (higher fidelity, e.g. mini 82M) if present, else int4 (nano/pico)
+        for pref in ["int8", "int4"] {
             if let Some(fname) = lf.model_files.get(pref) {
                 let cand = dir.join(fname);
                 if cand.is_file() {
@@ -254,8 +254,13 @@ pub struct KittenEngine {
 
 impl KittenEngine {
     /// Load ONLY the single requested language's ONNX model and single requested voice pack
-    /// to minimize RAM (~45–75 MB total RSS!).
-    pub fn load(dir: &Path, voice: Option<&str>, lang: Option<&str>) -> Result<Self> {
+    /// to minimize RAM (~45–120 MB total RSS).
+    pub fn load(
+        dir: &Path,
+        voice: Option<&str>,
+        lang: Option<&str>,
+        lexicon: Option<&Path>,
+    ) -> Result<Self> {
         let cfg = KittenConfig::load(dir)?;
         let (resolved_lang, voice_key) = cfg.resolve_voice(dir, voice, lang)?;
         let lf = cfg
@@ -271,7 +276,7 @@ impl KittenEngine {
         let vocab: HashMap<String, i64> = serde_json::from_str(&vocab_text)?;
 
         let cmu_path = dir.join(&cfg.g2p_dir).join("cmu_misaki_us.json");
-        let g2p = KittenG2P::load(
+        let mut g2p = KittenG2P::load(
             if resolved_lang == "en" {
                 Some(cmu_path.as_path())
             } else {
@@ -279,6 +284,9 @@ impl KittenEngine {
             },
             &vocab,
         )?;
+        if let Some(lex) = lexicon {
+            g2p.load_lexicon_file(lex)?;
+        }
 
         let (voice_pack, voice_rows, voice_dim) =
             load_voice_from_npz(&dir.join(&lf.voices), &voice_key)?;

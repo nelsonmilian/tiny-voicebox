@@ -27,7 +27,7 @@ pub struct KittenG2P {
 
 impl KittenG2P {
     pub fn load(cmu_path: Option<&Path>, vocab: &HashMap<String, i64>) -> Result<Self> {
-        let cmu: HashMap<String, String> = if let Some(p) = cmu_path {
+        let mut cmu: HashMap<String, String> = if let Some(p) = cmu_path {
             let text = fs::read_to_string(p)
                 .with_context(|| format!("Failed to read {}", p.display()))?;
             serde_json::from_str(&text)
@@ -35,6 +35,7 @@ impl KittenG2P {
         } else {
             HashMap::new()
         };
+        insert_builtin_tech_lexicon(&mut cmu);
         let vocab_chars: HashSet<char> = vocab.keys().filter_map(|k| k.chars().next()).collect();
         Ok(Self {
             cmu,
@@ -44,6 +45,18 @@ impl KittenG2P {
             es_num_rx: Regex::new(r"\b\d+(?:[.,]\d+)?%?\b").unwrap(),
             token_rx: Regex::new(r#"([A-Za-zÀ-ÿ]+(?:['’][A-Za-zÀ-ÿ]+)*|[.,!?;:\-—…()"“”]+)"#).unwrap(),
         })
+    }
+
+    /// Merge user-supplied word -> Misaki IPA overrides from a JSON object file (`{"word": "IPA"}`).
+    pub fn load_lexicon_file(&mut self, path: &Path) -> Result<()> {
+        let text = fs::read_to_string(path)
+            .with_context(|| format!("Failed to read lexicon {}", path.display()))?;
+        let extra: HashMap<String, String> = serde_json::from_str(&text)
+            .with_context(|| format!("Failed to parse JSON lexicon {}", path.display()))?;
+        for (k, v) in extra {
+            self.cmu.insert(k.trim().to_ascii_lowercase(), v);
+        }
+        Ok(())
     }
 
     /// Phonemize `text` for `"en"` or `"es"` and split into chunks <= `MAX_PHONEME_CHUNK` symbols.
@@ -138,8 +151,7 @@ impl KittenG2P {
 
     fn normalize_en(&self, text: &str) -> String {
         let mut s = text
-            .replace('’', "'")
-            .replace('‘', "'")
+            .replace(['’', '‘'], "'")
             .replace("Mr.", "Mister")
             .replace("Mrs.", "Misses")
             .replace("Ms.", "Miz")
@@ -231,21 +243,25 @@ impl KittenG2P {
     }
 
     fn en_word_to_ipa(&self, raw: &str) -> String {
-        // Common short ALL-CAPS acronyms (API, CPU, GPU, CLI, RAM, WAV, TTS, AI, UI, OS, ID, US, UK)
+        // Common short ALL-CAPS acronyms (API, CPU, GPU, GPT, RNN, MLP, CLI, TTS, AI, ...)
         if raw.len() >= 2
             && raw.len() <= 5
             && raw.chars().all(|c| c.is_ascii_uppercase())
-            && !matches!(raw, "RAM" | "WAV" | "PIN" | "MAC" | "RUN" | "SET" | "GET" | "TOP")
+            && !matches!(raw, "RAM" | "WAV" | "PIN" | "MAC" | "RUN" | "SET" | "GET" | "TOP" | "ONNX" | "RELU" | "GELU")
+            && (!self.cmu.contains_key(&raw.to_ascii_lowercase())
+                || matches!(
+                    raw,
+                    "AI" | "UI" | "OS" | "ID" | "US" | "UK" | "IO" | "IT"
+                        | "API" | "CLI" | "CPU" | "GPU" | "TTS" | "LLM" | "GPT"
+                        | "RNN" | "MLP" | "BPE" | "NLP" | "SVD" | "PII" | "PDF"
+                        | "SQL" | "SSH" | "URL" | "RSS"
+                ))
         {
-            if !self.cmu.contains_key(&raw.to_ascii_lowercase())
-                || matches!(raw, "AI" | "UI" | "OS" | "ID" | "US" | "UK" | "IO" | "IT" | "API" | "CLI" | "CPU" | "GPU" | "TTS" | "LLM" | "PDF" | "SQL" | "SSH" | "URL" | "RSS")
-            {
-                return raw
-                    .chars()
-                    .map(en_letter_ipa)
-                    .collect::<Vec<_>>()
-                    .join("");
-            }
+            return raw
+                .chars()
+                .map(en_letter_ipa)
+                .collect::<Vec<_>>()
+                .join(" ");
         }
 
         let w = raw.replace('’', "'").to_lowercase();
@@ -366,7 +382,7 @@ impl KittenG2P {
     }
 
     fn normalize_es(&self, text: &str) -> String {
-        let s = text.replace('¿', "").replace('¡', "");
+        let s = text.replace(['¿', '¡'], "");
         self.es_num_rx
             .replace_all(&s, |caps: &regex::Captures| {
                 let raw = caps.get(0).unwrap().as_str();
@@ -874,7 +890,7 @@ fn en_under_100(n: u64) -> String {
     ];
     if n < 20 {
         ONES[n as usize].to_string()
-    } else if n % 10 == 0 {
+    } else if n.is_multiple_of(10) {
         TENS[(n / 10) as usize].to_string()
     } else {
         format!("{} {}", TENS[(n / 10) as usize], ONES[(n % 10) as usize])
@@ -884,7 +900,7 @@ fn en_under_100(n: u64) -> String {
 fn en_under_1000(n: u64) -> String {
     if n < 100 {
         en_under_100(n)
-    } else if n % 100 == 0 {
+    } else if n.is_multiple_of(100) {
         format!("{} hundred", en_under_100(n / 100))
     } else {
         format!("{} hundred {}", en_under_100(n / 100), en_under_100(n % 100))
@@ -939,7 +955,7 @@ fn es_under_100(n: u64) -> String {
     ];
     if n < 30 {
         SPECIAL[n as usize].to_string()
-    } else if n % 10 == 0 {
+    } else if n.is_multiple_of(10) {
         TENS[(n / 10) as usize].to_string()
     } else {
         format!("{} y {}", TENS[(n / 10) as usize], SPECIAL[(n % 10) as usize])
@@ -955,7 +971,7 @@ fn es_under_1000(n: u64) -> String {
         "cien".to_string()
     } else if n < 100 {
         es_under_100(n)
-    } else if n % 100 == 0 {
+    } else if n.is_multiple_of(100) {
         HUNDREDS[(n / 100) as usize].to_string()
     } else {
         format!("{} {}", HUNDREDS[(n / 100) as usize], es_under_100(n % 100))
@@ -992,6 +1008,47 @@ fn es_int_to_words(n: u64) -> String {
     parts.join(" ")
 }
 
+fn insert_builtin_tech_lexicon(cmu: &mut HashMap<String, String>) {
+    // Modern AI, math, and software terms missing from classic CMUdict, in Misaki US IPA.
+    const ENTRIES: &[(&str, &str)] = &[
+        ("bengio", "bˈɛnʤiˌO"),
+        ("vaswani", "vɑswˈɑni"),
+        ("bahdanau", "bˌɑdɑnˈW"),
+        ("sutskever", "sˈʌtskəvəɹ"),
+        ("narasimhan", "nˌɑɹəsˈɪmhən"),
+        ("salimans", "sˈælɪmənz"),
+        ("karpathy", "kɑɹpˈɑθi"),
+        ("milian", "mˈɪliən"),
+        ("softmax", "sˈɔftmˌæks"),
+        ("relu", "ɹˈɛlˌu"),
+        ("gelu", "ʤˈɛlˌu"),
+        ("onnx", "ˈɑnɪks"),
+        ("kokoro", "kOkˈɔɹO"),
+        ("pytorch", "pˈItɔɹʧ"),
+        ("numpy", "nˈʌmpI"),
+        ("openai", "ˌOpən ˌA ˈI"),
+        ("chatgpt", "ʧˈæt ʤˈi pˈi tˈi"),
+        ("pretrained", "pɹˌitɹˈAnd"),
+        ("pretraining", "pɹˌitɹˈAnɪŋ"),
+        ("backprop", "bˈækpɹˌɑp"),
+        ("backpropagation", "bˌækpɹˌɑpəɡˈAʃən"),
+        ("layernorm", "lˈAəɹnˌɔɹm"),
+        ("tokenizer", "tˈOkənˌIzəɹ"),
+        ("tokenizers", "tˈOkənˌIzəɹz"),
+        ("tokenization", "tˌOkənəzˈAʃən"),
+        ("embedding", "ɪmbˈɛdɪŋ"),
+        ("embeddings", "ɪmbˈɛdɪŋz"),
+        ("multitask", "mˌʌltitˈæsk"),
+        ("unsupervised", "ˌʌnsˈupəɹvˌIzd"),
+        ("voicebox", "vˈYs bˌɑks"),
+        ("hyperframes", "hˈIpəɹfɹˌAmz"),
+        ("math", "mˈæθ"),
+    ];
+    for &(word, ipa) in ENTRIES {
+        cmu.entry(word.to_string()).or_insert_with(|| ipa.to_string());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1014,5 +1071,15 @@ mod tests {
         assert_eq!(en_int_to_words(42), "forty two");
         assert_eq!(en_year_to_words(2026), "twenty twenty six");
         assert_eq!(es_int_to_words(2026), "dos mil veintiséis");
+    }
+
+    #[test]
+    fn tech_lexicon_and_acronyms_pronounce_cleanly() {
+        let vocab: HashMap<String, i64> = HashMap::new();
+        let g2p = KittenG2P::load(None, &vocab).unwrap();
+        assert_eq!(g2p.en_word_to_ipa("Bengio"), "bˈɛnʤiˌO");
+        assert_eq!(g2p.en_word_to_ipa("softmax"), "sˈɔftmˌæks");
+        assert_eq!(g2p.en_word_to_ipa("GPT"), "ʤˈi pˈi tˈi");
+        assert_eq!(g2p.en_word_to_ipa("ReLU"), "ɹˈɛlˌu");
     }
 }

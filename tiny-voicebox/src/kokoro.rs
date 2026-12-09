@@ -303,19 +303,37 @@ impl KokoroEngine {
     }
 
     pub fn synthesize(&mut self, text: &str, speed: f32) -> Result<Vec<f32>> {
+        let mut out: Vec<f32> = Vec::new();
+        self.synthesize_stream(text, speed, |chunk| {
+            out.extend_from_slice(chunk);
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
+    pub fn synthesize_stream<F>(&mut self, text: &str, speed: f32, mut on_chunk: F) -> Result<()>
+    where
+        F: FnMut(&[f32]) -> Result<()>,
+    {
         let chunks = self.g2p.phonemize_chunks(text, &self.lang);
         if chunks.is_empty() {
-            return Ok(Vec::new());
+            return Ok(());
         }
         let gap_len = (GAP_SECS * KOKORO_SAMPLE_RATE as f32) as usize;
-        let mut out: Vec<f32> = Vec::new();
+        let gap = if gap_len > 0 {
+            vec![0.0f32; gap_len]
+        } else {
+            Vec::new()
+        };
         for (i, ps) in chunks.iter().enumerate() {
             let w = self.run_chunk(ps, speed)?;
-            out.extend_from_slice(&w);
-            if i + 1 < chunks.len() && gap_len > 0 {
-                out.resize(out.len() + gap_len, 0.0);
+            if !w.is_empty() {
+                on_chunk(&w)?;
+            }
+            if i + 1 < chunks.len() && !gap.is_empty() {
+                on_chunk(&gap)?;
             }
         }
-        Ok(out)
+        Ok(())
     }
 }

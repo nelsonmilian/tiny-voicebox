@@ -1360,6 +1360,63 @@ pub(crate) fn end_run_on(
     audio
 }
 
+/// Online run-on silence detector for streaming Libra synthesis: matches `end_run_on`
+/// thresholds (`-50 dB` for `3.5s` after voiced audio and `>= 0.3 * estimated_frames`)
+/// so a stalled utterance can stop generating early during streaming.
+pub(crate) struct StreamingSilenceGuard {
+    frame_samples: usize,
+    thresh: f64,
+    need_silent: usize,
+    min_frames: f64,
+    voiced: bool,
+    silent_run: usize,
+    total_frames: usize,
+}
+
+impl StreamingSilenceGuard {
+    pub(crate) fn new(estimated_frames: f64, sample_rate: u32, frame_rate: f64) -> Self {
+        let silence_db = -50.0f64;
+        let silent_s = 3.5f64;
+        let min_fraction = 0.3f64;
+        let frame_samples = ((sample_rate as f64) / frame_rate).round() as usize;
+        Self {
+            frame_samples: frame_samples.max(1),
+            thresh: 10f64.powf(silence_db / 10.0),
+            need_silent: ((silent_s * frame_rate).round() as usize).max(1),
+            min_frames: min_fraction * estimated_frames,
+            voiced: false,
+            silent_run: 0,
+            total_frames: 0,
+        }
+    }
+
+    /// Feed newly decoded audio samples. Returns `true` if prolonged post-speech silence
+    /// indicates run-on generation and the talker loop should terminate early.
+    pub(crate) fn feed(&mut self, samples: &[f32]) -> bool {
+        let n = self.frame_samples;
+        for slice in samples.chunks_exact(n) {
+            self.total_frames += 1;
+            let mean_sq = slice
+                .iter()
+                .map(|&x| (x as f64) * (x as f64))
+                .sum::<f64>()
+                / (n as f64);
+            if mean_sq > self.thresh {
+                self.voiced = true;
+                self.silent_run = 0;
+            } else if self.voiced {
+                self.silent_run += 1;
+                if self.silent_run >= self.need_silent
+                    && (self.total_frames as f64) >= self.min_frames
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
 // --------------------------------------------------------------------------- Shared Frontend
 
 pub(crate) struct LibraFrontend {
@@ -1755,61 +1812,153 @@ impl LibraEngine {
         Ok(frames)
     }
 
-    fn decode_codes(&mut self, frames: &[Vec<i64>]) -> Result<Vec<f32>> {
-        if frames.is_empty() {
-            return Ok(Vec::new());
-        }
-        let n_groups = self.cfg.num_code_groups;
+    fn init_decoder_state(&self) -> Result<Vec<(String, DynValue)>> {
         let mut state: Vec<(String, DynValue)> = Vec::with_capacity(self.dec_state_specs.len());
         for (name, shape) in &self.dec_state_specs {
             let elems: usize = shape.iter().product();
             let t = Tensor::from_array((shape.clone(), vec![0.0f32; elems]))?.into_dyn();
             state.push((name.clone(), t));
         }
+        Ok(state)
+    }
 
+    fn decode_chunk(
+        &mut self,
+        chunk: &[Vec<i64>],
+        start: usize,
+        state: &mut [(String, DynValue)],
+    ) -> Result<Vec<f32>> {
+        let n_groups = self.cfg.num_code_groups;
+        let mut flat = Vec::with_capacity(chunk.len() * n_groups);
+        for fr in chunk {
+            for &c in fr {
+                flat.push(c.max(0));
+            }
+        }
+        let codes_t = Tensor::from_array(([1usize, chunk.len(), n_groups], flat))?;
+        let start_t = Tensor::from_array(([1usize], vec![start as i64]))?;
+
+        let mut feed: Vec<(Cow<'_, str>, SessionInputValue<'_>)> =
+            Vec::with_capacity(state.len() + 2);
+        feed.push((Cow::Borrowed("codes"), codes_t.into()));
+        feed.push((Cow::Borrowed("start"), start_t.into()));
+        for (name, val) in state.iter() {
+            feed.push((Cow::Borrowed(name.as_str()), SessionInputValue::from(val)));
+        }
+
+        let mut outputs = self.decoder.run(feed)?;
+        let wave_chunk: Vec<f32> = {
+            let wave_val = outputs
+                .get("wave")
+                .context("Missing decoder output 'wave'")?;
+            let (_, samples) = wave_val.try_extract_tensor::<f32>()?;
+            samples.iter().map(|&x| x.clamp(-1.0, 1.0)).collect()
+        };
+
+        let mut next_vals = Vec::with_capacity(state.len());
+        for (name, _) in state.iter() {
+            let out_name = format!("new_{name}");
+            let v = outputs
+                .remove(&out_name)
+                .with_context(|| format!("Missing decoder output '{out_name}'"))?;
+            next_vals.push(v);
+        }
+        drop(outputs);
+        for ((_, slot), new_val) in state.iter_mut().zip(next_vals) {
+            *slot = new_val;
+        }
+        Ok(wave_chunk)
+    }
+
+    fn decode_codes(&mut self, frames: &[Vec<i64>]) -> Result<Vec<f32>> {
+        if frames.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut state = self.init_decoder_state()?;
         let mut wave_out = Vec::with_capacity(frames.len() * 1920);
         for start in (0..frames.len()).step_by(DECODE_CHUNK) {
             let chunk = &frames[start..(start + DECODE_CHUNK).min(frames.len())];
-            let mut flat = Vec::with_capacity(chunk.len() * n_groups);
-            for fr in chunk {
-                for &c in fr {
-                    flat.push(c.max(0));
-                }
-            }
-            let codes_t = Tensor::from_array(([1usize, chunk.len(), n_groups], flat))?;
-            let start_t = Tensor::from_array(([1usize], vec![start as i64]))?;
-
-            let mut feed: Vec<(Cow<'_, str>, SessionInputValue<'_>)> =
-                Vec::with_capacity(state.len() + 2);
-            feed.push((Cow::Borrowed("codes"), codes_t.into()));
-            feed.push((Cow::Borrowed("start"), start_t.into()));
-            for (name, val) in &state {
-                feed.push((Cow::Borrowed(name.as_str()), SessionInputValue::from(val)));
-            }
-
-            let mut outputs = self.decoder.run(feed)?;
-            {
-                let wave_val = outputs
-                    .get("wave")
-                    .context("Missing decoder output 'wave'")?;
-                let (_, samples) = wave_val.try_extract_tensor::<f32>()?;
-                wave_out.extend(samples.iter().map(|&x| x.clamp(-1.0, 1.0)));
-            }
-
-            let mut next_vals = Vec::with_capacity(state.len());
-            for (name, _) in &state {
-                let out_name = format!("new_{name}");
-                let v = outputs
-                    .remove(&out_name)
-                    .with_context(|| format!("Missing decoder output '{out_name}'"))?;
-                next_vals.push(v);
-            }
-            drop(outputs);
-            for ((_, slot), new_val) in state.iter_mut().zip(next_vals) {
-                *slot = new_val;
-            }
+            let wav = self.decode_chunk(chunk, start, &mut state)?;
+            wave_out.extend_from_slice(&wav);
         }
         Ok(wave_out)
+    }
+
+    fn generate_and_decode_stream<F>(
+        &mut self,
+        prompt: &LibraPrompt,
+        seed: u32,
+        max_frames: usize,
+        estimated_frames: f64,
+        mut on_audio: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&[f32]) -> Result<()>,
+    {
+        let eos = self.cfg.codec_ids.eos as usize;
+        let suppressed = self.cfg.suppressed_code0;
+        let sampling = self.cfg.sampling.clone();
+
+        let (mut h, mut logits, mut k, mut v) = self.run_talker_prefill(prompt)?;
+        let mut seen = vec![false; logits.len()];
+        let mut sample_buf = Vec::with_capacity(logits.len());
+        let mut scratch = Vec::with_capacity(logits.len());
+        let mut dec_state = self.init_decoder_state()?;
+        let mut pending: Vec<Vec<i64>> = Vec::with_capacity(DECODE_CHUNK);
+        let mut decoded_frames = 0usize;
+        let mut silence_guard =
+            StreamingSilenceGuard::new(estimated_frames, self.cfg.sample_rate, self.cfg.frame_rate);
+
+        for f in 0..max_frames {
+            let c0 = sample_first_code(
+                &logits,
+                &seen,
+                f,
+                &sampling,
+                eos,
+                suppressed,
+                seed,
+                &mut sample_buf,
+                &mut scratch,
+            );
+            if c0 == eos {
+                break;
+            }
+            if c0 < seen.len() {
+                seen[c0] = true;
+            }
+            let codes = self.run_residuals(&h, c0 as i64, seed, f, &mut sample_buf, &mut scratch)?;
+            pending.push(codes.clone());
+
+            if pending.len() >= DECODE_CHUNK {
+                let wav = self.decode_chunk(&pending, decoded_frames, &mut dec_state)?;
+                decoded_frames += pending.len();
+                pending.clear();
+                let stop_early = silence_guard.feed(&wav);
+                if !wav.is_empty() {
+                    on_audio(&wav)?;
+                }
+                if stop_early {
+                    break;
+                }
+            }
+
+            if f + 1 < max_frames {
+                let (next_h, next_lg, next_k, next_v) = self.run_talker_step(&codes, k, v)?;
+                h = next_h;
+                logits = next_lg;
+                k = next_k;
+                v = next_v;
+            }
+        }
+
+        if !pending.is_empty() {
+            let wav = self.decode_chunk(&pending, decoded_frames, &mut dec_state)?;
+            if !wav.is_empty() {
+                on_audio(&wav)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn synthesize(&mut self, text: &str) -> Result<Vec<f32>> {
@@ -1865,6 +2014,64 @@ impl LibraEngine {
         }
         Ok(out)
     }
+
+    pub fn synthesize_stream<F>(&mut self, text: &str, mut on_chunk: F) -> Result<()>
+    where
+        F: FnMut(&[f32]) -> Result<()>,
+    {
+        let runs: Vec<(String, String)> = if self.lang == "auto" {
+            language_runs(text)
+        } else {
+            vec![(self.lang.clone(), text.to_string())]
+        };
+        let instruction = self
+            .cfg
+            .style_text(self.style.as_deref(), self.pace.as_deref())?;
+        let style_ids = instruction.as_deref().map(|s| self.front.encode_style(s));
+
+        let mut utts: Vec<(String, String)> = Vec::new();
+        for (lg, t) in runs {
+            for u in self.front.prepare_utterances(&self.cfg, &t, &lg, self.quiet)? {
+                utts.push((lg.clone(), u));
+            }
+        }
+        if utts.is_empty() {
+            return Ok(());
+        }
+
+        let gap_samples = (UTTERANCE_GAP_SECS * self.cfg.sample_rate as f64) as usize;
+        let gap = if gap_samples > 0 {
+            vec![0.0f32; gap_samples]
+        } else {
+            Vec::new()
+        };
+        for (i, (lg, u)) in utts.iter().enumerate() {
+            let ids = self.front.encode_utterance(u, lg);
+            let lang_cfg = self.cfg.language(lg)?;
+            let lang_id = lang_cfg.id;
+            let cps = lang_cfg.chars_per_second;
+            let prompt = build_prompt(
+                &self.cfg,
+                &ids,
+                self.voice.id,
+                lang_id,
+                style_ids.as_deref(),
+            )?;
+
+            let est = (u.chars().count() as f64) / cps * self.cfg.frame_rate;
+            let cap = self.cfg.max_frames.min(((est * 2.5) as usize) + 75);
+            let utt_seed = ((self.seed as u64)
+                .wrapping_mul(1_000_003)
+                .wrapping_add(7919 * (i as u64))
+                & 0x7FFF_FFFF) as u32;
+
+            self.generate_and_decode_stream(&prompt, utt_seed, cap, est, &mut on_chunk)?;
+            if i + 1 < utts.len() && !gap.is_empty() {
+                on_chunk(&gap)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1912,5 +2119,20 @@ mod tests {
         assert_eq!(runs.len(), 2);
         assert_eq!(runs[0].0, "en");
         assert_eq!(runs[1].0, "ja");
+    }
+
+    #[test]
+    fn streaming_silence_guard_triggers_on_run_on_only() {
+        let mut guard = StreamingSilenceGuard::new(40.0, 24_000, 12.5);
+        let voiced = vec![0.1f32; 1920 * 10]; // 0.8s voiced speech
+        assert!(!guard.feed(&voiced));
+        // Short natural pause (2.0s = 25 frames) must NOT trigger early stop
+        let pause = vec![0.0f32; 1920 * 25];
+        assert!(!guard.feed(&pause));
+        // Another voiced burst resets the silent run counter
+        assert!(!guard.feed(&voiced));
+        // 3.6s (45 frames) of trailing silence after voiced speech DOES trigger
+        let run_on = vec![0.0f32; 1920 * 45];
+        assert!(guard.feed(&run_on));
     }
 }

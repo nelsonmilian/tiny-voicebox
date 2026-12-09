@@ -151,3 +151,70 @@ fn cuda_device_hints_feature_flag_when_not_compiled() {
         "unexpected stderr: {stderr}"
     );
 }
+
+#[test]
+fn help_lists_streaming_flags() {
+    let out = Command::new(bin())
+        .arg("--help")
+        .output()
+        .expect("run tiny-voicebox --help");
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("--stream"));
+    assert!(stdout.contains("--no-stream"));
+}
+
+#[test]
+fn stream_stdout_pcm_matches_wav_payload() {
+    let model = dist_dir("kitten-pico");
+    if !model.join("config.json").is_file() {
+        return;
+    }
+    let text = "Hello streaming from Tiny Voicebox. Second sentence arrives right behind it.";
+    let wav = std::env::temp_dir().join(format!(
+        "tiny-voicebox-stream-ref-{}.wav",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&wav);
+
+    let ref_out = Command::new(bin())
+        .args(["--offline", "--size", "pico", "--model-dir"])
+        .arg(&model)
+        .args(["-v", "eleanor", "-l", "en", "-q", text, "-o"])
+        .arg(&wav)
+        .output()
+        .expect("run reference wav synthesis");
+    assert!(
+        ref_out.status.success(),
+        "reference wav failed: {}",
+        String::from_utf8_lossy(&ref_out.stderr)
+    );
+    let wav_bytes = std::fs::read(&wav).expect("read ref wav");
+    let _ = std::fs::remove_file(&wav);
+    assert!(wav_bytes.len() > 44 + 4800);
+
+    let pcm_out = Command::new(bin())
+        .args(["--offline", "--size", "pico", "--model-dir"])
+        .arg(&model)
+        .args(["-v", "eleanor", "-l", "en", "-q", text, "-o", "-"])
+        .output()
+        .expect("run stdout pcm streaming");
+    assert!(
+        pcm_out.status.success(),
+        "stdout pcm failed: {}",
+        String::from_utf8_lossy(&pcm_out.stderr)
+    );
+    assert_eq!(
+        pcm_out.stdout.len(),
+        wav_bytes.len() - 44,
+        "PCM byte length should exactly match WAV data payload"
+    );
+    assert_eq!(pcm_out.stdout.len() % 2, 0);
+    let peak = pcm_out
+        .stdout
+        .chunks_exact(2)
+        .map(|c| i16::from_le_bytes([c[0], c[1]]).unsigned_abs())
+        .max()
+        .unwrap_or(0);
+    assert!(peak > 1000, "Streamed PCM appears silent (peak={peak})");
+}

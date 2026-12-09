@@ -42,9 +42,13 @@ tiny-voicebox download --size all
 
 ```bash
 # Expressive 16-language narration with Libra-TTS (auto-uses Metal on macOS, CUDA when built with --features cuda, ONNX CPU elsewhere)
+# `--play` streams live to your speakers as audio generates (~0.5s time-to-first-audio on Metal/CUDA; use `--no-stream` to buffer first)
 tiny-voicebox --model libra -v nina --style documentary --play "Before you touch a single formula, ask why GPT was invented."
 tiny-voicebox --model libra -v jon --style warm --pace slow -o story.wav "He paused <short pause> and smiled <chuckle>."
 tiny-voicebox --model libra -v sofia -l es --play "Hola, esta es una prueba en español con Libra."
+# Stream live to speakers AND write WAV simultaneously, or stream raw 24 kHz s16le mono PCM to stdout (`-o -`):
+tiny-voicebox --model libra -v nina --play -o narration.wav "Streams live while saving to disk."
+tiny-voicebox --model libra -v nina -o - "Pipe raw PCM audio." | ffplay -nodisp -autoexit -f s16le -ar 24000 -ac 1 -
 # Force CUDA GPU index, BF16 weights (Metal or NVIDIA Ampere+ SM 8.0), or CPU ONNX backend:
 tiny-voicebox --model libra --device cuda --gpu 0 -v nina -o out.wav "Running Libra on CUDA Q8."
 tiny-voicebox --model libra --quant bf16 -v nina -o out.wav "Running Libra GPU in BF16."
@@ -78,7 +82,7 @@ tiny-voicebox skill --install --global
 
 ## Linux Notes
 
-- **Speaker playback (`--play`):** Automatically tries `pw-play` (PipeWire), `paplay` (PulseAudio), `aplay` (ALSA), and `ffplay`.
+- **Speaker playback (`--play`):** Streams live via `pw-play` (PipeWire), `paplay` (PulseAudio), `aplay` (ALSA), or `ffplay` (macOS uses native CoreAudio `AudioQueue`).
 - **Multi-GPU selection:** Pass `--gpu <INDEX>` (or set `TINY_VOICEBOX_GPU=<INDEX>` or `CUDA_VISIBLE_DEVICES=<INDEX>`).
 - **Graceful CPU fallback:** A binary built with `--features cuda` automatically falls back to ONNX CPU when `--device auto` detects no NVIDIA GPU.
 

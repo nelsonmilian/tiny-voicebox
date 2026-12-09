@@ -19,12 +19,13 @@ use candle_nn::rotary_emb::rope;
 
 use crate::libra::{
     build_prompt, end_run_on, gumbel_noise_groups, language_runs, sample_first_code,
-    LibraCodecConfig, LibraConfig, LibraFrontend, LibraPrompt, LibraVoice, TransformerDims,
-    UTTERANCE_GAP_SECS,
+    LibraCodecConfig, LibraConfig, LibraFrontend, LibraPrompt, LibraVoice, StreamingSilenceGuard,
+    TransformerDims, UTTERANCE_GAP_SECS,
 };
 
 pub const LIBRA_Q8_FILENAME: &str = "model.q8_0.gguf";
 const CODEC_CHUNK: usize = 24;
+const STREAM_CODEC_CHUNK: usize = 8; // 8 frames = 0.64s audio -> ~0.5s TTFA on Apple Metal / CUDA
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LibraQuant {
@@ -2086,6 +2087,170 @@ impl LibraGpuEngine {
         Ok((frames, talker_s, pred_s))
     }
 
+    fn decode_res_slice(
+        &self,
+        c0_slice: &[i64],
+        res_buf: &Tensor,
+        start_frame: usize,
+        n_res: usize,
+        dec_st: &mut CodecState,
+    ) -> Result<Vec<f32>> {
+        let n = c0_slice.len();
+        let res_vec = res_buf
+            .narrow(0, start_frame * n_res, n * n_res)?
+            .to_vec1::<u32>()?;
+        let mut chunk_frames = Vec::with_capacity(n);
+        for (&c0, res_chunk) in c0_slice.iter().zip(res_vec.chunks_exact(n_res)) {
+            let mut fr = Vec::with_capacity(self.cfg.num_code_groups);
+            fr.push(c0);
+            for &cg in res_chunk {
+                fr.push(cg as i64);
+            }
+            chunk_frames.push(fr);
+        }
+        self.decoder.decode_chunk(&chunk_frames, start_frame, dec_st)
+    }
+
+    fn generate_and_decode_stream<F>(
+        &self,
+        prompt: &LibraPrompt,
+        seed: u32,
+        max_frames: usize,
+        estimated_frames: f64,
+        mut on_audio: F,
+    ) -> Result<(usize, f64, f64, f64)>
+    where
+        F: FnMut(&[f32]) -> Result<()>,
+    {
+        let p_len = prompt.text_ids.len();
+        let max_seq = p_len + max_frames + 1;
+        ensure!(
+            max_seq <= self.talker.cos_table.dim(0)?,
+            "Prompt + max_frames ({max_seq}) exceeds talker RoPE table"
+        );
+        let talker_kv = self.talker.alloc_kv(max_seq, self.dtype, &self.dev)?;
+        let pred_kv = self
+            .predictor
+            .alloc_kv(self.cfg.num_code_groups + 2, self.dtype, &self.dev)?;
+
+        let mut talker_s = 0.0f64;
+        let mut pred_s = 0.0f64;
+        let mut dec_s = 0.0f64;
+        let t0 = Instant::now();
+
+        let ti_vec: Vec<u32> = prompt.text_ids.iter().map(|&v| v.max(0) as u32).collect();
+        let ci_vec: Vec<u32> = prompt.codec_ids.iter().map(|&v| v.max(0) as u32).collect();
+        let ti = Tensor::from_vec(ti_vec, (p_len,), &self.dev)?;
+        let ci = Tensor::from_vec(ci_vec, (p_len,), &self.dev)?;
+        let cm = Tensor::from_vec(prompt.codec_mask.clone(), (p_len, 1), &self.dev)?
+            .to_dtype(self.dtype)?;
+
+        let x_pre = (self.text_embed(&ti)?
+            + self.codec_emb.forward(&ci)?.broadcast_mul(&cm)?)?;
+        let pre_out = self.talker.forward(x_pre, 0, &talker_kv, &self.kernels)?;
+        let mut h_last = rms_norm(
+            &pre_out.narrow(0, p_len - 1, 1)?,
+            &self.talker.norm,
+            self.talker.eps,
+        )?;
+        talker_s += t0.elapsed().as_secs_f64();
+
+        let eos = self.cfg.codec_ids.eos as usize;
+        let suppressed = self.cfg.suppressed_code0;
+        let vocab_sz = self.cfg.talker.vocab;
+        let n_res = self.cfg.num_code_groups - 1;
+        let mut seen = vec![false; vocab_sz];
+        let mut sample_buf = Vec::with_capacity(vocab_sz);
+        let mut scratch = Vec::with_capacity(vocab_sz);
+        let mut c0_list: Vec<i64> = Vec::with_capacity(max_frames.min(256));
+        let res_buf = Tensor::zeros((max_frames * n_res,), DType::U32, &self.dev)?;
+
+        let mut dec_st = self.decoder.initial_state()?;
+        let mut decoded_frames = 0usize;
+        let mut silence_guard =
+            StreamingSilenceGuard::new(estimated_frames, self.cfg.sample_rate, self.cfg.frame_rate);
+
+        for f in 0..max_frames {
+            let ts = Instant::now();
+            let lg_raw = self.codec_head.forward(&h_last)?.squeeze(0)?;
+            let lg = if self.dtype == DType::F32 {
+                lg_raw.to_vec1::<f32>()?
+            } else {
+                lg_raw.to_dtype(DType::F32)?.to_vec1::<f32>()?
+            };
+            let c0 = sample_first_code(
+                &lg,
+                &seen,
+                f,
+                &self.cfg.sampling,
+                eos,
+                suppressed,
+                seed,
+                &mut sample_buf,
+                &mut scratch,
+            );
+            talker_s += ts.elapsed().as_secs_f64();
+            if c0 == eos {
+                break;
+            }
+            if c0 < seen.len() {
+                seen[c0] = true;
+            }
+
+            let tp = Instant::now();
+            let emb_sum = self.run_residuals_gpu(&h_last, c0, seed, f, &pred_kv, &res_buf)?;
+            c0_list.push(c0 as i64);
+            pred_s += tp.elapsed().as_secs_f64();
+
+            if c0_list.len() - decoded_frames >= STREAM_CODEC_CHUNK {
+                let td = Instant::now();
+                let wav = self.decode_res_slice(
+                    &c0_list[decoded_frames..],
+                    &res_buf,
+                    decoded_frames,
+                    n_res,
+                    &mut dec_st,
+                )?;
+                dec_s += td.elapsed().as_secs_f64();
+                decoded_frames = c0_list.len();
+                let stop_early = silence_guard.feed(&wav);
+                if !wav.is_empty() {
+                    on_audio(&wav)?;
+                }
+                if stop_early {
+                    break;
+                }
+            }
+
+            if f + 1 < max_frames {
+                let tt = Instant::now();
+                let x_step = (emb_sum + &self.pad_embed)?;
+                let out_step = self
+                    .talker
+                    .forward(x_step, p_len + f, &talker_kv, &self.kernels)?;
+                h_last = rms_norm(&out_step, &self.talker.norm, self.talker.eps)?;
+                talker_s += tt.elapsed().as_secs_f64();
+            }
+        }
+
+        if decoded_frames < c0_list.len() {
+            let td = Instant::now();
+            let wav = self.decode_res_slice(
+                &c0_list[decoded_frames..],
+                &res_buf,
+                decoded_frames,
+                n_res,
+                &mut dec_st,
+            )?;
+            dec_s += td.elapsed().as_secs_f64();
+            if !wav.is_empty() {
+                on_audio(&wav)?;
+            }
+        }
+
+        Ok((c0_list.len(), talker_s, pred_s, dec_s))
+    }
+
     pub fn synthesize(&mut self, text: &str) -> Result<Vec<f32>> {
         let runs: Vec<(String, String)> = if self.lang == "auto" {
             language_runs(text)
@@ -2158,6 +2323,82 @@ impl LibraGpuEngine {
             }
         }
         Ok(out)
+    }
+
+    pub fn synthesize_stream<F>(&mut self, text: &str, mut on_chunk: F) -> Result<()>
+    where
+        F: FnMut(&[f32]) -> Result<()>,
+    {
+        let runs: Vec<(String, String)> = if self.lang == "auto" {
+            language_runs(text)
+        } else {
+            vec![(self.lang.clone(), text.to_string())]
+        };
+        let instruction = self
+            .cfg
+            .style_text(self.style.as_deref(), self.pace.as_deref())?;
+        let style_ids = instruction.as_deref().map(|s| self.front.encode_style(s));
+
+        let mut utts: Vec<(String, String)> = Vec::new();
+        for (lg, t) in runs {
+            for u in self
+                .front
+                .prepare_utterances(&self.cfg, &t, &lg, self.quiet)?
+            {
+                utts.push((lg.clone(), u));
+            }
+        }
+        if utts.is_empty() {
+            return Ok(());
+        }
+
+        let gap_samples = (UTTERANCE_GAP_SECS * self.cfg.sample_rate as f64) as usize;
+        let gap = if gap_samples > 0 {
+            vec![0.0f32; gap_samples]
+        } else {
+            Vec::new()
+        };
+        let profile = std::env::var("TINY_VOICEBOX_PROFILE")
+            .ok()
+            .and_then(|s| s.parse::<u8>().ok())
+            .unwrap_or(0)
+            >= 1;
+        for (i, (lg, u)) in utts.iter().enumerate() {
+            let ids = self.front.encode_utterance(u, lg);
+            let lang_cfg = self.cfg.language(lg)?;
+            let prompt = build_prompt(
+                &self.cfg,
+                &ids,
+                self.voice.id,
+                lang_cfg.id,
+                style_ids.as_deref(),
+            )?;
+
+            let est = (u.chars().count() as f64) / lang_cfg.chars_per_second * self.cfg.frame_rate;
+            let cap = self.cfg.max_frames.min(((est * 2.5) as usize) + 75);
+            let utt_seed = ((self.seed as u64)
+                .wrapping_mul(1_000_003)
+                .wrapping_add(7919 * (i as u64))
+                & 0x7FFF_FFFF) as u32;
+
+            let (n_frames, talker_s, pred_s, dec_s) =
+                self.generate_and_decode_stream(&prompt, utt_seed, cap, est, &mut on_chunk)?;
+            if profile {
+                eprintln!(
+                    "  [{} stream profile utt {}] {} frames | talker {:.3}s | predictor {:.3}s | decoder {:.3}s",
+                    self.backend_label,
+                    i + 1,
+                    n_frames,
+                    talker_s,
+                    pred_s,
+                    dec_s
+                );
+            }
+            if i + 1 < utts.len() && !gap.is_empty() {
+                on_chunk(&gap)?;
+            }
+        }
+        Ok(())
     }
 }
 

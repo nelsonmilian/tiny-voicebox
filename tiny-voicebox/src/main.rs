@@ -14,14 +14,14 @@ mod libra_metal_kernels;
 mod skill;
 
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 
-use crate::audio::{play_audio, play_wav_file, write_wav_pcm16};
+use crate::audio::{play_audio, play_wav_file, write_pcm16_le, write_wav_pcm16, StreamingPlayer};
 use crate::download::{
     default_model_dir, ensure_model_downloaded, is_model_complete, model_folder_name,
 };
@@ -133,13 +133,21 @@ struct Args {
     #[arg(short, long)]
     file: Option<PathBuf>,
 
-    /// Output WAV file path (defaults to tiny-voicebox.wav unless --play is used alone)
+    /// Output WAV file path (or `-` to stream raw s16le mono PCM to stdout; defaults to tiny-voicebox.wav unless --play is used)
     #[arg(short, long)]
     output: Option<PathBuf>,
 
-    /// Play generated speech directly through the system speakers
+    /// Play generated speech directly through the system speakers (streams live as it generates)
     #[arg(short, long)]
     play: bool,
+
+    /// Stream audio live as it generates (default for --play on real-time backends; implies --play if -o is not set)
+    #[arg(long, conflicts_with = "no_stream")]
+    stream: bool,
+
+    /// Disable live streaming playback and buffer the entire audio before playing
+    #[arg(long, conflicts_with = "stream")]
+    no_stream: bool,
 
     /// Voice name (e.g. eleanor/danny for Kitten, af_heart/am_michael for Kokoro, nina/jon for Libra). Use --list to see all
     #[arg(short, long)]
@@ -353,6 +361,19 @@ impl Engine {
             Engine::Libra(e) => e.synthesize(text),
             #[cfg(any(target_os = "macos", feature = "cuda"))]
             Engine::LibraGpu(e) => e.synthesize(text),
+        }
+    }
+
+    fn synthesize_stream<F>(&mut self, text: &str, speed: f32, on_chunk: F) -> Result<()>
+    where
+        F: FnMut(&[f32]) -> Result<()>,
+    {
+        match self {
+            Engine::Kitten(e) => e.synthesize_stream(text, speed, on_chunk),
+            Engine::Kokoro(e) => e.synthesize_stream(text, speed, on_chunk),
+            Engine::Libra(e) => e.synthesize_stream(text, on_chunk),
+            #[cfg(any(target_os = "macos", feature = "cuda"))]
+            Engine::LibraGpu(e) => e.synthesize_stream(text, on_chunk),
         }
     }
 }
@@ -750,6 +771,96 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    let stdout_pcm = args
+        .output
+        .as_deref()
+        .map(|p| p == Path::new("-"))
+        .unwrap_or(false);
+    let do_play = args.play || (args.stream && args.output.is_none());
+    let realtime_capable =
+        args.size != ModelSize::Libra || libra_backend != LibraBackendChoice::Cpu;
+    let use_stream =
+        stdout_pcm || (do_play && !args.no_stream && (args.stream || realtime_capable));
+
+    if use_stream {
+        let sample_rate = engine.sample_rate();
+        let save_wav_path: Option<PathBuf> = if stdout_pcm {
+            None
+        } else {
+            args.output.clone()
+        };
+        let mut player = if do_play {
+            Some(StreamingPlayer::new(sample_rate)?)
+        } else {
+            None
+        };
+        let stdout = io::stdout();
+        let mut pcm_out = if stdout_pcm {
+            Some(BufWriter::new(stdout.lock()))
+        } else {
+            None
+        };
+        let mut recorded: Vec<f32> = Vec::new();
+        let mut total_samples: usize = 0;
+        let mut ttfa_secs: Option<f64> = None;
+
+        let t_syn = Instant::now();
+        engine.synthesize_stream(&text, args.speed, |chunk| {
+            if chunk.is_empty() {
+                return Ok(());
+            }
+            if ttfa_secs.is_none() {
+                ttfa_secs = Some(t_syn.elapsed().as_secs_f64());
+            }
+            total_samples += chunk.len();
+            if save_wav_path.is_some() {
+                recorded.extend_from_slice(chunk);
+            }
+            if let Some(ref mut w) = pcm_out {
+                write_pcm16_le(w, chunk)?;
+                w.flush()?;
+            }
+            if let Some(ref mut p) = player {
+                p.push(chunk)?;
+            }
+            Ok(())
+        })?;
+        let syn_secs = t_syn.elapsed().as_secs_f64();
+
+        if let Some(ref mut w) = pcm_out {
+            w.flush()?;
+        }
+        if let Some(ref out) = save_wav_path {
+            write_wav_pcm16(out, &recorded, sample_rate)?;
+        }
+        if let Some(p) = player {
+            p.finish()?;
+        }
+
+        if !args.quiet {
+            let audio_secs = total_samples as f64 / sample_rate as f64;
+            let ttfa = ttfa_secs.unwrap_or(syn_secs);
+            let target_label = match (&save_wav_path, stdout_pcm, do_play) {
+                (Some(p), false, true) => format!("{} + speakers (stream)", p.display()),
+                (None, true, true) => format!("stdout (pcm s16le {sample_rate}Hz) + speakers"),
+                (None, true, false) => format!("stdout (pcm s16le {sample_rate}Hz)"),
+                _ => "speakers (stream)".to_string(),
+            };
+            eprintln!(
+                "{}: {:.2}s audio in {:.3}s ({:.1}x RT | ttfa {:.3}s | {model_label}/{}/{}, load {:.3}s)",
+                target_label,
+                audio_secs,
+                syn_secs,
+                audio_secs / syn_secs.max(1e-9),
+                ttfa,
+                engine.active_lang(),
+                engine.active_voice(),
+                load_secs
+            );
+        }
+        return Ok(());
+    }
+
     let t_syn = Instant::now();
     let samples = engine.synthesize(&text, args.speed)?;
     let syn_secs = t_syn.elapsed().as_secs_f64();
@@ -758,7 +869,7 @@ fn main() -> Result<()> {
     let saved_path: Option<PathBuf> = if let Some(ref out) = args.output {
         write_wav_pcm16(out, &samples, engine.sample_rate())?;
         Some(out.clone())
-    } else if !args.play {
+    } else if !do_play {
         let default_out = PathBuf::from("tiny-voicebox.wav");
         write_wav_pcm16(&default_out, &samples, engine.sample_rate())?;
         Some(default_out)
@@ -783,7 +894,7 @@ fn main() -> Result<()> {
         );
     }
 
-    if args.play {
+    if do_play {
         if let Some(ref p) = saved_path {
             play_wav_file(p)?;
         } else {

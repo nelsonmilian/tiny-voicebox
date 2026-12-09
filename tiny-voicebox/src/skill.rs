@@ -25,9 +25,13 @@ description: Use the offline `tiny-voicebox` Rust CLI (powered by Apache 2.0 Kit
 
 ```bash
 # Expressive 16-language narration with Libra-TTS (uses Metal on macOS, CUDA when built with --features cuda, ONNX CPU elsewhere)
+# `--play` streams audio live as it generates (~0.5s time-to-first-audio on Metal/CUDA; pass `--no-stream` to buffer first)
 tiny-voicebox --model libra -v nina --style documentary --play "Before you touch a single formula, ask why GPT was invented."
 tiny-voicebox --model libra -v jon --style warm --pace slow -o story.wav "He paused <short pause> and smiled <chuckle>."
 tiny-voicebox --model libra -v sofia -l es --play "Hola, esta es una prueba en español con Libra."
+# Stream live AND save to WAV, or stream raw 24 kHz s16le mono PCM to stdout (`-o -`):
+tiny-voicebox --model libra -v nina --play -o out.wav "Streams live while saving to disk."
+tiny-voicebox --model libra -v nina -o - "Pipe raw PCM audio." | ffplay -nodisp -autoexit -f s16le -ar 24000 -ac 1 -
 # Force CUDA GPU index, BF16 weights on GPU, or ONNX CPU if needed:
 tiny-voicebox --model libra --device cuda --gpu 0 -v nina -o out.wav "Running Libra on CUDA Q8."
 tiny-voicebox --model libra --quant bf16 -v nina -o out.wav "Running Libra GPU in BF16."

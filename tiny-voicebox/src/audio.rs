@@ -573,10 +573,30 @@ mod linux_pipe {
     use std::process::{Child, Command, Stdio};
     use std::sync::mpsc::{self, Sender};
     use std::thread::{self, JoinHandle};
+    use std::time::{Duration, Instant};
 
     use anyhow::{bail, Result};
 
     use super::write_pcm16_le;
+
+    /// Wait briefly after spawning a streaming audio player so immediate daemon/device
+    /// connection failures (e.g. `pw-play` when PipeWire isn't running) exit and allow
+    /// falling back to the next candidate instead of failing later with `BrokenPipe`.
+    pub(super) fn wait_player_startup(child: &mut Child, grace: Duration) -> bool {
+        let deadline = Instant::now() + grace;
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) | Err(_) => return false,
+                Ok(None) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return true;
+                    }
+                    thread::sleep(Duration::from_millis(5).min(deadline - now));
+                }
+            }
+        }
+    }
 
     pub struct PipeStreamingPlayer {
         tx: Option<Sender<Vec<u8>>>,
@@ -650,7 +670,7 @@ mod linux_pipe {
                     .stderr(Stdio::null())
                     .spawn()
                 {
-                    if child.try_wait().ok().flatten().is_none() {
+                    if wait_player_startup(&mut child, Duration::from_millis(80)) {
                         spawned = Some(child);
                         break;
                     }
@@ -878,6 +898,40 @@ mod tests {
             write_pcm16_le(&mut streamed, chunk)?;
         }
         assert_eq!(streamed.as_slice(), &wav_bytes[44..]);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_player_startup_detects_early_exit_and_live_pipe() -> Result<()> {
+        use std::process::Stdio;
+        use std::time::Duration;
+
+        // Simulates a player (e.g. pw-play without PipeWire) failing ~10 ms after spawn.
+        let mut failing = Command::new("sh")
+            .args(["-c", "sleep 0.01; exit 1"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        assert!(!linux_pipe::wait_player_startup(
+            &mut failing,
+            Duration::from_millis(80)
+        ));
+
+        // Simulates a healthy player blocked waiting for PCM bytes on stdin.
+        let mut live = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        assert!(linux_pipe::wait_player_startup(
+            &mut live,
+            Duration::from_millis(40)
+        ));
+        drop(live.stdin.take());
+        let status = live.wait()?;
+        assert!(status.success());
         Ok(())
     }
 }

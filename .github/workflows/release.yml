@@ -26,12 +26,6 @@ jobs:
             archive: tar.gz
             bin: tiny-voicebox
             native: true
-          - platform: macos-x86_64
-            os: macos-15
-            target: x86_64-apple-darwin
-            archive: tar.gz
-            bin: tiny-voicebox
-            native: false
           - platform: linux-x86_64
             os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
@@ -44,6 +38,7 @@ jobs:
             archive: tar.gz
             bin: tiny-voicebox
             native: true
+            rustflags: "-C target-feature=+fp16"
           - platform: windows-x86_64
             os: windows-2022
             target: x86_64-pc-windows-msvc
@@ -72,10 +67,14 @@ jobs:
       - name: Run unit & CLI tests
         if: matrix.native
         working-directory: tiny-voicebox
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
         run: cargo test --locked --target ${{ matrix.target }}
 
       - name: Build release binary
         working-directory: tiny-voicebox
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
         run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Package release archive (Unix)

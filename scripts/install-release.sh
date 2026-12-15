@@ -19,8 +19,7 @@ case "$OS" in
   Darwin)
     case "$ARCH" in
       arm64|aarch64) PLATFORM="macos-arm64" ;;
-      x86_64)        PLATFORM="macos-x86_64" ;;
-      *) echo "error: unsupported macOS arch: $ARCH" >&2; exit 1 ;;
+      *) echo "error: prebuilt macOS releases require Apple Silicon (arm64); got $ARCH" >&2; exit 1 ;;
     esac
     ;;
   Linux)

@@ -114,11 +114,6 @@ fn current_platform_spec() -> Result<PlatformAssetSpec> {
             archive_ext: "tar.gz",
             bin_name: "tiny-voicebox",
         }),
-        ("macos", "x86_64") => Ok(PlatformAssetSpec {
-            platform: "macos-x86_64",
-            archive_ext: "tar.gz",
-            bin_name: "tiny-voicebox",
-        }),
         ("linux", "x86_64") => Ok(PlatformAssetSpec {
             platform: "linux-x86_64",
             archive_ext: "tar.gz",

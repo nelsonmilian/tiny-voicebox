@@ -56,11 +56,32 @@ tiny-voicebox --model libra --list
 tiny-voicebox --model kokoro --list
 tiny-voicebox --model mini --list
 
+# Self-update binary from GitHub Releases (SHA-256 verified)
+tiny-voicebox update --check
+tiny-voicebox update
+
 # Pre-download or verify models explicitly (SHA-256 verified into ~/.local/share/tiny-voicebox/)
+tiny-voicebox download --size whistle
+tiny-voicebox download --size cohere
+tiny-voicebox download --size moonshine
 tiny-voicebox download --size libra
 tiny-voicebox download --size kokoro
 tiny-voicebox download --size mini
 tiny-voicebox download --size all
+
+# Local full-duplex speech I/O (Mic + WebRTC AEC3 + RNN VAD + offline STT + streaming TTS, zero built-in LLM)
+# Interactive echo & barge-in test (defaults to Kitten Pico TTS + Cactus Whistle 16.9 MB 7-lang STT):
+tiny-voicebox duplex --echo
+tiny-voicebox duplex --echo --stt cohere --clean   # Cohere Transcribe 2.0 Nano (14-lang, filler-stripped dictation)
+# Built-in MCP stdio server (connects directly to Claude Code / Codex CLI / Antigravity):
+tiny-voicebox duplex --mcp --size pico --stt whistle
+# Raw JSONL full-duplex protocol on stdin/stdout (speech_start/barge_in/transcript <-> speak/speak_token/cancel):
+tiny-voicebox duplex --stdio --size pico --stt cohere --clean
+# Standalone offline WAV transcription (Candle Metal/CUDA/CPU):
+tiny-voicebox transcribe recording.wav                                      # Cactus Whistle (16.9 MB, 7 langs, Apache 2.0)
+tiny-voicebox transcribe --stt cohere recording.wav                         # Cohere Transcribe 2.0 Nano (450M Q8, 14 langs, Apache 2.0)
+tiny-voicebox transcribe --stt cohere --clean --timestamps --json rec.wav   # Clean dictation + 10ms word timestamps JSON
+tiny-voicebox transcribe --stt moonshine recording.wav                      # Moonshine Tiny (27M, EN, MIT)
 ```
 
 ## Highlighted Voices & Controls

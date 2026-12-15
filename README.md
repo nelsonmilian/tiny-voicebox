@@ -12,12 +12,27 @@
 | `kokoro` | 82M Q8 | ~98 MB | Studio-grade narration (Kokoro-82M v1.0) | 28 EN (US/UK) + 3 ES |
 | `libra` | 0.3B Q8/FP32 | ~680 MB (Metal/CUDA Q8) / ~1.75 GB (ONNX) | Expressive 16-language raw-text LLM TTS (Libra-TTS) | 8 voices, 16 langs, 12 styles + tags |
 
+### Speech-to-Text (STT) Models (`--stt`)
+
+| Model (`--stt`) | Params / Format | Disk | Quality & Role | Languages & Features |
+| --- | :---: | :---: | --- | --- |
+| `whistle` *(default)* | ~55M CQ2/4 (`.cact`) | **16.9 MB** | Ultra-tiny, fast, 0% silence hallucination ([Cactus Whistle](https://huggingface.co/Cactus-Compute/whistle), Apache 2.0) | 7 langs (`en, de, fr, es, it, nl, pl`), auto-LID |
+| `cohere` | 450M Q8/BF16 | ~470 MB (Q8) / 870 MB (BF16) | High-accuracy multilingual ([Cohere Transcribe 2.0 Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano), Apache 2.0) | 14 langs, auto-LID, `--clean` mode, 10 ms `--timestamps` |
+| `moonshine` | 27M FP32 | ~108 MB | Lightweight English fallback ([Moonshine Tiny](https://huggingface.co/UsefulSensors/moonshine-tiny), MIT) | English |
+
 ## Quick Start
 
 `tiny-voicebox` is **self-bootstrapping**: on first run, if the requested model isn't found locally, it automatically downloads and SHA-256-verifies the Apache 2.0 weights into `~/.local/share/tiny-voicebox/` (pass `--offline` to disable auto-download).
 
 ```bash
-# 1. Build standalone Rust release binary (macOS includes Metal GPU automatically; Linux/Windows CPU default)
+# Install latest prebuilt GitHub Release (macOS/Linux, SHA-256 verified):
+curl -fsSL https://raw.githubusercontent.com/nelsonmilian/tiny-voicebox/main/scripts/install-release.sh | sh
+
+# Self-update anytime from GitHub Releases:
+tiny-voicebox update            # download, SHA-256 verify, and replace binary in place
+tiny-voicebox update --check    # check if a newer release is available
+
+# Or build standalone Rust release binary from source (macOS includes Metal GPU automatically; Linux/Windows CPU default):
 cargo build --release --manifest-path tiny-voicebox/Cargo.toml
 
 # 1b. Or build with NVIDIA CUDA GPU support on Linux/Windows (requires CUDA Toolkit 11.4–13.x, zero cuDNN needed):
@@ -78,6 +93,19 @@ tiny-voicebox --model kokoro --list
 tiny-voicebox --model mini --list
 tiny-voicebox --model kokoro --benchmark 3 "Some days, the smallest moments are the ones we remember."
 tiny-voicebox skill --install --global
+
+# Local full-duplex voice I/O (Mic + WebRTC AEC3 + RNN VAD + offline STT on Metal/CUDA/CPU + streaming TTS)
+# No built-in LLM — connects directly to Claude Code, Codex CLI, Antigravity, or any script:
+tiny-voicebox duplex --echo                                 # interactive local test (defaults to Whistle 16.9 MB STT + Pico TTS)
+tiny-voicebox duplex --echo --stt cohere --clean            # high-accuracy 14-lang Cohere Transcribe 2.0 Nano + filler removal
+tiny-voicebox duplex --mcp --size pico --stt whistle        # built-in stdio MCP server (duplex_listen, duplex_speak, duplex_cancel, duplex_status)
+tiny-voicebox duplex --stdio --size pico --stt cohere       # newline-delimited JSONL duplex protocol on stdin/stdout
+
+# Standalone offline WAV transcription (pure Rust Candle Metal/CUDA/CPU):
+tiny-voicebox transcribe recording.wav                                      # Cactus Whistle (16.9 MB, 7 langs, Apache 2.0)
+tiny-voicebox transcribe --stt cohere recording.wav                         # Cohere Transcribe 2.0 Nano (450M Q8, 14 langs, Apache 2.0)
+tiny-voicebox transcribe --stt cohere --clean --timestamps --json rec.wav   # Clean dictation + 10ms word timestamps JSON
+tiny-voicebox transcribe --stt moonshine recording.wav                      # Moonshine Tiny (27M, EN, MIT)
 ```
 
 ## Linux Notes
@@ -89,5 +117,5 @@ tiny-voicebox skill --install --global
 ## License & Attribution
 
 - **License:** [Apache 2.0](LICENSE)
-- **Models:** [KittenML/kitten-tts-2-{pico,nano,mini}](https://huggingface.co/KittenML), [onnx-community/Kokoro-82M-v1.0-ONNX](https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX), & [Ekam/Libra-TTS](https://huggingface.co/Ekam/Libra-TTS) (Apache 2.0)
+- **Models:** [KittenML/kitten-tts-2-{pico,nano,mini}](https://huggingface.co/KittenML), [onnx-community/Kokoro-82M-v1.0-ONNX](https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX), [Ekam/Libra-TTS](https://huggingface.co/Ekam/Libra-TTS), [Cactus-Compute/whistle](https://huggingface.co/Cactus-Compute/whistle), [CohereLabs/cohere-transcribe-2.0-nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) (Apache 2.0), & [UsefulSensors/moonshine-tiny](https://huggingface.co/UsefulSensors/moonshine-tiny) (MIT)
 - **Runtime:** [ort](https://github.com/pykeio/ort) (ONNX Runtime for Rust) & [candle](https://github.com/huggingface/candle) (Apple Metal on macOS, NVIDIA CUDA with `--features cuda`)

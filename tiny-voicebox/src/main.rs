@@ -1,5 +1,8 @@
 mod audio;
+mod cohere;
 mod download;
+mod duplex;
+mod duplex_audio;
 mod kitten;
 mod kitten_g2p;
 mod kokoro;
@@ -11,7 +14,11 @@ mod libra_cuda_kernels;
 mod libra_gpu;
 #[cfg(target_os = "macos")]
 mod libra_metal_kernels;
+mod moonshine;
 mod skill;
+mod stt;
+mod update;
+mod whistle;
 
 use std::fs;
 use std::io::{self, BufWriter, Read, Write};
@@ -22,9 +29,12 @@ use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::audio::{play_audio, play_wav_file, write_pcm16_le, write_wav_pcm16, StreamingPlayer};
+use crate::cohere::{quantize_cohere_to_q8, CohereQuant, CohereStt, COHERE_Q8_FILENAME};
 use crate::download::{
     default_model_dir, ensure_model_downloaded, is_model_complete, model_folder_name,
 };
+use crate::duplex::{run_duplex, DuplexMode};
+use crate::duplex_audio::DuplexAudioConfig;
 use crate::kitten::{KittenConfig, KittenEngine};
 use crate::kokoro::{KokoroEngine, KOKORO_SAMPLE_RATE, KOKORO_VOICES};
 use crate::libra::{LibraConfig, LibraEngine};
@@ -32,7 +42,11 @@ use crate::libra::{LibraConfig, LibraEngine};
 use crate::libra_gpu::{
     quantize_libra_to_q8, LibraGpuBackend, LibraGpuEngine, LibraQuant, LIBRA_Q8_FILENAME,
 };
+use crate::moonshine::{read_wav_mono_16k, MoonshineStt};
 use crate::skill::{install_skill, SKILL_MD};
+use crate::stt::{default_candle_device, SttEngine, SttOptions};
+use crate::update::{run_update, UpdateOptions, DEFAULT_RELEASE_REPO};
+use crate::whistle::WhistleStt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum ModelSize {
@@ -69,6 +83,16 @@ enum QuantMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum SttModel {
+    /// Cactus Whistle (16.9 MB Apache 2.0, 7 langs: en/es/de/fr/it/nl/pl, ultra-tiny & fast)
+    Whistle,
+    /// Cohere Transcribe 2.0 Nano (450M Apache 2.0, 14 langs, clean/verbatim, 10ms word timestamps)
+    Cohere,
+    /// Moonshine Tiny (27M MIT, ~108 MB, English-only)
+    Moonshine,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum DownloadTarget {
     /// Kitten-TTS 2 Nano (~28 MB EN+ES INT4)
     Nano,
@@ -80,22 +104,111 @@ enum DownloadTarget {
     Kokoro,
     /// Libra-TTS (~680 MB GPU Q8 on Metal/CUDA / ~1.75 GB ONNX CPU, 16 languages)
     Libra,
+    /// Cactus Whistle STT (16.9 MB Apache 2.0, 7 languages: en/es/de/fr/it/nl/pl)
+    Whistle,
+    /// Cohere Transcribe 2.0 Nano STT (~470 MB Q8 / 870 MB BF16, Apache 2.0, 14 languages)
+    Cohere,
+    /// Moonshine Tiny STT (~108 MB pure safetensors for Candle Metal/CUDA/CPU)
+    Moonshine,
     /// Both Nano and Pico (~43 MB total)
     Both,
-    /// Lightweight & mid models: Pico, Nano, Mini, and Kokoro (~237 MB; pass --size libra separately for Libra-TTS)
+    /// Lightweight & mid models: Pico, Nano, Mini, and Kokoro (~237 MB; pass --size libra/whistle/cohere/moonshine separately)
     All,
 }
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// Download (or verify) TTS model weights from Hugging Face
+    /// Download (or verify) TTS/STT model weights from Hugging Face
     Download {
-        /// Which model to download (default: nano; options: pico, nano, mini, kokoro, libra, both, all)
+        /// Which model to download (default: nano; options: pico, nano, mini, kokoro, libra, whistle, cohere, moonshine, both, all)
         #[arg(short = 's', long, alias = "model", value_enum, default_value_t = DownloadTarget::Nano)]
         size: DownloadTarget,
         /// Custom output directory (defaults to ~/.local/share/tiny-voicebox/<model>)
         #[arg(short, long)]
         dir: Option<PathBuf>,
+    },
+    /// Start local full-duplex voice I/O (Mic + WebRTC AEC3 + RNN VAD + offline STT + streaming TTS)
+    Duplex {
+        /// TTS model to use (default: pico for lowest latency; also nano, mini, kokoro, libra)
+        #[arg(short = 's', long, alias = "model", value_enum, default_value_t = ModelSize::Pico)]
+        size: ModelSize,
+        /// STT model to use (default: whistle 16.9 MB 7-lang; also cohere 450M 14-lang or moonshine 27M EN)
+        #[arg(long, value_enum, env = "TINY_VOICEBOX_STT", default_value_t = SttModel::Whistle)]
+        stt: SttModel,
+        /// STT language code (defaults to --lang when explicit; pass 'auto' for automatic language detection)
+        #[arg(long)]
+        stt_lang: Option<String>,
+        /// Cohere clean dictation mode (strips fillers like "uh" and repetitions)
+        #[arg(long)]
+        clean: bool,
+        /// TTS voice name
+        #[arg(short, long)]
+        voice: Option<String>,
+        /// TTS language (default: en)
+        #[arg(short, long, default_value = "en")]
+        lang: String,
+        /// Speech speed multiplier for Kitten/Kokoro (default: 1.0)
+        #[arg(long, default_value_t = 1.0)]
+        speed: f32,
+        /// Speaking style for Libra-TTS
+        #[arg(long)]
+        style: Option<String>,
+        /// Speaking pace for Libra-TTS (slow or fast; requires --style)
+        #[arg(long)]
+        pace: Option<String>,
+        /// Run as a built-in MCP JSON-RPC 2.0 stdio server (for Claude Code, Codex CLI, Antigravity)
+        #[arg(long, conflicts_with_all = ["stdio", "echo"])]
+        mcp: bool,
+        /// Run newline-delimited JSONL duplex protocol on stdin/stdout (default)
+        #[arg(long, conflicts_with_all = ["mcp", "echo"])]
+        stdio: bool,
+        /// Run interactive echo test loop (speak, hear reply, interrupt mid-sentence to test barge-in)
+        #[arg(long, conflicts_with_all = ["mcp", "stdio"])]
+        echo: bool,
+        /// Disable WebRTC AEC3 echo cancellation (use only with closed headphones)
+        #[arg(long)]
+        no_aec: bool,
+        /// Estimated speaker-to-mic delay in ms for AEC3 (default: 40)
+        #[arg(long, default_value_t = 40)]
+        aec_delay_ms: i32,
+        /// Neural RNN VAD speech probability threshold in [0.0, 1.0] (default: 0.55)
+        #[arg(long, default_value_t = 0.55)]
+        vad_threshold: f32,
+        /// Sustained speech (ms) while speaking to trigger instant barge-in (default: 220)
+        #[arg(long, default_value_t = 220)]
+        barge_in_ms: u32,
+        /// Trailing silence (ms) after speech to trigger transcription (default: 550)
+        #[arg(long, default_value_t = 550)]
+        silence_ms: u32,
+        /// Custom STT model directory
+        #[arg(long)]
+        stt_dir: Option<PathBuf>,
+        /// Custom TTS model directory
+        #[arg(long)]
+        tts_dir: Option<PathBuf>,
+    },
+    /// Transcribe a WAV file offline using Whistle (16.9 MB), Cohere Transcribe 2.0 Nano (450M), or Moonshine Tiny
+    Transcribe {
+        /// Path to input WAV file (16-bit PCM or 32-bit float)
+        file: PathBuf,
+        /// STT model to use (default: whistle; also cohere or moonshine)
+        #[arg(long, value_enum, env = "TINY_VOICEBOX_STT", default_value_t = SttModel::Whistle)]
+        stt: SttModel,
+        /// Language code (default: auto; Whistle supports en/de/fr/es/it/nl/pl; Cohere supports 14 langs)
+        #[arg(short, long, default_value = "auto")]
+        lang: String,
+        /// Cohere clean dictation mode (strips fillers like "uh" and repetitions; default is verbatim)
+        #[arg(long)]
+        clean: bool,
+        /// Emit 10 ms word-level timestamps (Cohere Transcribe 2.0 Nano)
+        #[arg(long)]
+        timestamps: bool,
+        /// Output structured JSON ({"text", "language", "words"?})
+        #[arg(long)]
+        json: bool,
+        /// Custom STT model directory
+        #[arg(long)]
+        stt_dir: Option<PathBuf>,
     },
     /// Print or install the embedded agent SKILL.md for tiny-voicebox
     Skill {
@@ -108,6 +221,21 @@ enum Command {
         /// Custom base skills directory when using --install
         #[arg(long)]
         dir: Option<PathBuf>,
+    },
+    /// Self-update tiny-voicebox from GitHub Releases (SHA-256 verified)
+    Update {
+        /// Check if a newer release is available without modifying the binary
+        #[arg(long)]
+        check: bool,
+        /// Install a specific release tag (e.g. v0.5.0)
+        #[arg(long = "version", value_name = "TAG")]
+        target_version: Option<String>,
+        /// Reinstall even if already on the latest release (or overwrite a CUDA build)
+        #[arg(long)]
+        force: bool,
+        /// GitHub owner/repo to fetch releases from
+        #[arg(long, env = "TINY_VOICEBOX_UPDATE_REPO", default_value = DEFAULT_RELEASE_REPO)]
+        repo: String,
     },
 }
 
@@ -194,7 +322,7 @@ struct Args {
     model_dir: Option<PathBuf>,
 
     /// Disable automatic model download when weights are not found locally
-    #[arg(long)]
+    #[arg(long, global = true)]
     offline: bool,
 
     /// List installed languages and voices and exit
@@ -206,7 +334,7 @@ struct Args {
     benchmark: Option<usize>,
 
     /// Suppress timing summary on stderr
-    #[arg(short, long)]
+    #[arg(short, long, global = true)]
     quiet: bool,
 }
 
@@ -315,7 +443,7 @@ fn read_input_text(args: &Args) -> Result<String> {
     Ok(buf)
 }
 
-enum Engine {
+pub(crate) enum Engine {
     Kitten(KittenEngine),
     Kokoro(KokoroEngine),
     Libra(Box<LibraEngine>),
@@ -324,7 +452,7 @@ enum Engine {
 }
 
 impl Engine {
-    fn sample_rate(&self) -> u32 {
+    pub(crate) fn sample_rate(&self) -> u32 {
         match self {
             Engine::Kitten(e) => e.cfg.sample_rate,
             Engine::Kokoro(_) => KOKORO_SAMPLE_RATE,
@@ -334,7 +462,7 @@ impl Engine {
         }
     }
 
-    fn active_lang(&self) -> &str {
+    pub(crate) fn active_lang(&self) -> &str {
         match self {
             Engine::Kitten(e) => e.active_lang(),
             Engine::Kokoro(e) => e.active_lang(),
@@ -344,7 +472,7 @@ impl Engine {
         }
     }
 
-    fn active_voice(&self) -> &str {
+    pub(crate) fn active_voice(&self) -> &str {
         match self {
             Engine::Kitten(e) => e.active_voice(),
             Engine::Kokoro(e) => e.active_voice(),
@@ -354,7 +482,7 @@ impl Engine {
         }
     }
 
-    fn synthesize(&mut self, text: &str, speed: f32) -> Result<Vec<f32>> {
+    pub(crate) fn synthesize(&mut self, text: &str, speed: f32) -> Result<Vec<f32>> {
         match self {
             Engine::Kitten(e) => e.synthesize(text, speed),
             Engine::Kokoro(e) => e.synthesize(text, speed),
@@ -364,7 +492,7 @@ impl Engine {
         }
     }
 
-    fn synthesize_stream<F>(&mut self, text: &str, speed: f32, on_chunk: F) -> Result<()>
+    pub(crate) fn synthesize_stream<F>(&mut self, text: &str, speed: f32, on_chunk: F) -> Result<()>
     where
         F: FnMut(&[f32]) -> Result<()>,
     {
@@ -473,6 +601,82 @@ fn resolve_ort_cuda_device(device: ExecDevice, gpu_id: usize) -> Result<Option<u
     }
 }
 
+fn resolve_stt_device(device: ExecDevice, gpu_id: usize) -> Result<(candle_core::Device, String)> {
+    match device {
+        ExecDevice::Cpu => Ok((candle_core::Device::Cpu, "cpu".to_string())),
+        ExecDevice::Metal => {
+            #[cfg(target_os = "macos")]
+            {
+                let dev = candle_core::Device::new_metal(0)
+                    .context("Failed to initialize Apple Metal device")?;
+                Ok((dev, "metal".to_string()))
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = gpu_id;
+                bail!("--device metal is only supported on macOS");
+            }
+        }
+        ExecDevice::Cuda => {
+            #[cfg(feature = "cuda")]
+            {
+                let dev = candle_core::Device::new_cuda(gpu_id)
+                    .with_context(|| format!("Failed to initialize CUDA device {gpu_id}"))?;
+                Ok((dev, format!("cuda:{gpu_id}")))
+            }
+            #[cfg(not(feature = "cuda"))]
+            {
+                let _ = gpu_id;
+                bail!(
+                    "--device cuda requires building with CUDA support: `cargo build --release --features cuda --manifest-path tiny-voicebox/Cargo.toml`"
+                );
+            }
+        }
+        ExecDevice::Auto => Ok(default_candle_device(Some(gpu_id))),
+    }
+}
+
+fn load_stt_engine(
+    stt: SttModel,
+    stt_dir: Option<PathBuf>,
+    device: ExecDevice,
+    gpu_id: usize,
+    quant: QuantMode,
+    offline: bool,
+    quiet: bool,
+) -> Result<SttEngine> {
+    let (dev, label) = resolve_stt_device(device, gpu_id)?;
+    match stt {
+        SttModel::Whistle => {
+            let dir = resolve_or_bootstrap_dir(stt_dir, "whistle", offline, quiet)?;
+            Ok(SttEngine::Whistle(Box::new(WhistleStt::load(
+                &dir, dev, label,
+            )?)))
+        }
+        SttModel::Cohere => {
+            let fam = if quant == QuantMode::Bf16 {
+                "cohere-bf16"
+            } else {
+                "cohere"
+            };
+            let dir = resolve_or_bootstrap_dir(stt_dir, fam, offline, quiet)?;
+            let cq = match quant {
+                QuantMode::Q8 => CohereQuant::Q8,
+                QuantMode::Bf16 => CohereQuant::Bf16,
+            };
+            Ok(SttEngine::Cohere(Box::new(CohereStt::load(
+                &dir, dev, label, cq, quiet,
+            )?)))
+        }
+        SttModel::Moonshine => {
+            let dir = resolve_or_bootstrap_dir(stt_dir, "moonshine", offline, quiet)?;
+            Ok(SttEngine::Moonshine(Box::new(MoonshineStt::load(
+                &dir, dev, label,
+            )?)))
+        }
+    }
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
 
@@ -493,17 +697,25 @@ fn main() -> Result<()> {
                 } else {
                     "libra"
                 };
+                let cohere_fam = if args.quant == QuantMode::Bf16 {
+                    "cohere-bf16"
+                } else {
+                    "cohere"
+                };
                 let families: &[&str] = match size {
                     DownloadTarget::Nano => &["nano"],
                     DownloadTarget::Pico => &["pico"],
                     DownloadTarget::Mini => &["mini"],
                     DownloadTarget::Kokoro => &["kokoro"],
                     DownloadTarget::Libra => &[libra_fam],
+                    DownloadTarget::Whistle => &["whistle"],
+                    DownloadTarget::Cohere => &[cohere_fam],
+                    DownloadTarget::Moonshine => &["moonshine"],
                     DownloadTarget::Both => &["nano", "pico"],
                     DownloadTarget::All => &["pico", "nano", "mini", "kokoro"],
                 };
                 if dir.is_some() && families.len() > 1 {
-                    bail!("--dir can only be used with a single --size (pico, nano, mini, kokoro, or libra)");
+                    bail!("--dir can only be used with a single --size (pico, nano, mini, kokoro, libra, whistle, cohere, or moonshine)");
                 }
                 for &fam in families {
                     let target = match &dir {
@@ -515,9 +727,250 @@ fn main() -> Result<()> {
                     if fam == "libra-gpu" && !target.join(LIBRA_Q8_FILENAME).is_file() {
                         quantize_libra_to_q8(&target, true, args.quiet)?;
                     }
+                    if fam == "cohere" && !target.join(COHERE_Q8_FILENAME).is_file() {
+                        quantize_cohere_to_q8(&target, true, args.quiet)?;
+                    }
                     println!("Ready: {} in {}", model_folder_name(fam), target.display());
                 }
                 return Ok(());
+            }
+            Command::Transcribe {
+                file,
+                stt,
+                lang,
+                clean,
+                timestamps,
+                json,
+                stt_dir,
+            } => {
+                if (clean || timestamps) && stt != SttModel::Cohere {
+                    bail!(
+                        "--clean and --timestamps require `--stt cohere` (Cohere Transcribe 2.0 Nano)"
+                    );
+                }
+                let t_load = Instant::now();
+                let engine = load_stt_engine(
+                    stt,
+                    stt_dir,
+                    args.device,
+                    args.gpu,
+                    args.quant,
+                    args.offline,
+                    args.quiet,
+                )?;
+                let load_s = t_load.elapsed().as_secs_f64();
+
+                let pcm = read_wav_mono_16k(&file)?;
+                let audio_s = pcm.len() as f64 / 16_000.0;
+                let opts = SttOptions {
+                    lang: Some(lang),
+                    clean,
+                    timestamps,
+                };
+                let t_stt = Instant::now();
+                let res = engine.transcribe(&pcm, &opts)?;
+                let stt_s = t_stt.elapsed().as_secs_f64();
+
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    println!("{}", res.text);
+                    if timestamps && !res.words.is_empty() {
+                        for w in &res.words {
+                            println!("  {:6.2} - {:6.2}  {}", w.start, w.end, w.text);
+                        }
+                    }
+                }
+                let _ = io::stdout().flush();
+                if !args.quiet {
+                    let lang_suffix = res
+                        .language
+                        .as_deref()
+                        .map(|l| format!(" | lang={l}"))
+                        .unwrap_or_default();
+                    eprintln!(
+                        "transcribe: {:.2}s audio in {:.3}s ({:.1}x RT | {}/{}{}, load {:.3}s)",
+                        audio_s,
+                        stt_s,
+                        audio_s / stt_s.max(1e-9),
+                        engine.model_label(),
+                        engine.backend_label(),
+                        lang_suffix,
+                        load_s
+                    );
+                }
+                return Ok(());
+            }
+            Command::Duplex {
+                size,
+                stt,
+                stt_lang,
+                clean,
+                voice,
+                lang,
+                speed,
+                style,
+                pace,
+                mcp,
+                stdio: _,
+                echo,
+                no_aec,
+                aec_delay_ms,
+                vad_threshold,
+                barge_in_ms,
+                silence_ms,
+                stt_dir,
+                tts_dir,
+            } => {
+                if clean && stt != SttModel::Cohere {
+                    bail!("--clean requires `--stt cohere` (Cohere Transcribe 2.0 Nano)");
+                }
+                let mode = if mcp {
+                    DuplexMode::Mcp
+                } else if echo {
+                    DuplexMode::Echo
+                } else {
+                    DuplexMode::Stdio
+                };
+
+                // 1. Load offline STT engine (Whistle 16.9 MB default, Cohere Nano 450M, or Moonshine Tiny)
+                let stt_engine = load_stt_engine(
+                    stt,
+                    stt_dir,
+                    args.device,
+                    args.gpu,
+                    args.quant,
+                    args.offline,
+                    args.quiet,
+                )?;
+                let effective_stt_lang = stt_lang.or_else(|| {
+                    if lang.eq_ignore_ascii_case("auto") {
+                        None
+                    } else {
+                        Some(lang.clone())
+                    }
+                });
+                let stt_opts = SttOptions {
+                    lang: effective_stt_lang,
+                    clean,
+                    timestamps: false,
+                };
+
+                // 2. Load selected TTS engine (defaults to Kitten Pico for ~50ms TTFA)
+                let libra_backend = if size == ModelSize::Libra {
+                    resolve_libra_backend(args.device, args.gpu)?
+                } else {
+                    LibraBackendChoice::Cpu
+                };
+                let ort_cuda_dev = if size != ModelSize::Libra {
+                    resolve_ort_cuda_device(args.device, args.gpu)?
+                } else {
+                    #[cfg(feature = "ort-cuda")]
+                    {
+                        match libra_backend {
+                            LibraBackendChoice::OrtCuda { device_id } => Some(device_id),
+                            _ => None,
+                        }
+                    }
+                    #[cfg(not(feature = "ort-cuda"))]
+                    {
+                        None
+                    }
+                };
+                let family = match size {
+                    ModelSize::Nano => "nano",
+                    ModelSize::Pico => "pico",
+                    ModelSize::Mini => "mini",
+                    ModelSize::Kokoro => "kokoro",
+                    ModelSize::Libra => {
+                        if libra_backend.is_candle_gpu() {
+                            if args.quant == QuantMode::Bf16 {
+                                "libra-gpu-bf16"
+                            } else {
+                                "libra-gpu"
+                            }
+                        } else {
+                            "libra"
+                        }
+                    }
+                };
+                let tts_label = model_folder_name(family);
+                let tts_path = resolve_or_bootstrap_dir(
+                    tts_dir.or(args.model_dir.clone()),
+                    family,
+                    args.offline,
+                    args.quiet,
+                )?;
+
+                let engine = match size {
+                    ModelSize::Libra => match libra_backend {
+                        #[cfg(any(target_os = "macos", feature = "cuda"))]
+                        LibraBackendChoice::CandleGpu(gpu_backend) => {
+                            let quant = match args.quant {
+                                QuantMode::Q8 => LibraQuant::Q8,
+                                QuantMode::Bf16 => LibraQuant::Bf16,
+                            };
+                            Engine::LibraGpu(Box::new(LibraGpuEngine::load(
+                                &tts_path,
+                                voice.as_deref(),
+                                &lang,
+                                style.as_deref(),
+                                pace.as_deref(),
+                                args.seed,
+                                args.lexicon.as_deref(),
+                                gpu_backend,
+                                quant,
+                                args.quiet,
+                            )?))
+                        }
+                        _ => Engine::Libra(Box::new(LibraEngine::load(
+                            &tts_path,
+                            voice.as_deref(),
+                            &lang,
+                            style.as_deref(),
+                            pace.as_deref(),
+                            args.seed,
+                            args.lexicon.as_deref(),
+                            ort_cuda_dev,
+                            args.quiet,
+                        )?)),
+                    },
+                    ModelSize::Kokoro => Engine::Kokoro(KokoroEngine::load(
+                        &tts_path,
+                        voice.as_deref(),
+                        if lang == "auto" { None } else { Some(lang.as_str()) },
+                        args.lexicon.as_deref(),
+                        ort_cuda_dev,
+                        args.offline,
+                        args.quiet,
+                    )?),
+                    _ => Engine::Kitten(KittenEngine::load(
+                        &tts_path,
+                        voice.as_deref(),
+                        if lang == "auto" { Some("en") } else { Some(lang.as_str()) },
+                        args.lexicon.as_deref(),
+                        ort_cuda_dev,
+                    )?),
+                };
+
+                let audio_cfg = DuplexAudioConfig {
+                    aec: !no_aec,
+                    aec_delay_ms,
+                    vad_threshold,
+                    barge_in_ms,
+                    silence_ms,
+                    ..Default::default()
+                };
+                return run_duplex(
+                    mode,
+                    engine,
+                    tts_label,
+                    speed,
+                    stt_engine,
+                    stt_opts,
+                    audio_cfg,
+                    args.quiet,
+                );
             }
             Command::Skill {
                 install,
@@ -531,6 +984,23 @@ fn main() -> Result<()> {
                     print!("{SKILL_MD}");
                 }
                 return Ok(());
+            }
+            Command::Update {
+                check,
+                target_version,
+                force,
+                repo,
+            } => {
+                if args.offline {
+                    bail!("Cannot run `tiny-voicebox update` in --offline mode.");
+                }
+                return run_update(&UpdateOptions {
+                    repo,
+                    target_version,
+                    check_only: check,
+                    force,
+                    quiet: args.quiet,
+                });
             }
         }
     }

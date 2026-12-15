@@ -218,3 +218,59 @@ fn stream_stdout_pcm_matches_wav_payload() {
         .unwrap_or(0);
     assert!(peak > 1000, "Streamed PCM appears silent (peak={peak})");
 }
+
+#[test]
+fn help_lists_duplex_and_transcribe_subcommands() {
+    let out = Command::new(bin())
+        .arg("--help")
+        .output()
+        .expect("run tiny-voicebox --help");
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("duplex"));
+    assert!(stdout.contains("transcribe"));
+
+    let d_help = Command::new(bin())
+        .args(["duplex", "--help"])
+        .output()
+        .expect("run tiny-voicebox duplex --help");
+    assert!(d_help.status.success());
+    let d_out = String::from_utf8_lossy(&d_help.stdout);
+    assert!(d_out.contains("--mcp"));
+    assert!(d_out.contains("--stdio"));
+    assert!(d_out.contains("--echo"));
+    assert!(d_out.contains("--no-aec"));
+    assert!(d_out.contains("--stt"));
+
+    let t_help = Command::new(bin())
+        .args(["transcribe", "--help"])
+        .output()
+        .expect("run tiny-voicebox transcribe --help");
+    assert!(t_help.status.success());
+    let t_out = String::from_utf8_lossy(&t_help.stdout);
+    assert!(t_out.contains("--stt"));
+    assert!(t_out.contains("whistle"));
+    assert!(t_out.contains("cohere"));
+    assert!(t_out.contains("moonshine"));
+    assert!(t_out.contains("--clean"));
+    assert!(t_out.contains("--timestamps"));
+    assert!(t_out.contains("--json"));
+
+    let u_help = Command::new(bin())
+        .args(["update", "--help"])
+        .output()
+        .expect("run tiny-voicebox update --help");
+    assert!(u_help.status.success());
+    let u_out = String::from_utf8_lossy(&u_help.stdout);
+    assert!(u_out.contains("--check"));
+    assert!(u_out.contains("--version"));
+    assert!(u_out.contains("--force"));
+    assert!(u_out.contains("--repo"));
+
+    let u_off = Command::new(bin())
+        .args(["--offline", "update"])
+        .output()
+        .expect("run tiny-voicebox --offline update");
+    assert!(!u_off.status.success());
+    assert!(String::from_utf8_lossy(&u_off.stderr).contains("--offline"));
+}

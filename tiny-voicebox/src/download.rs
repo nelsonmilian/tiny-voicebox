@@ -19,6 +19,9 @@ const PICO_REPO: &str = "https://huggingface.co/KittenML/kitten-tts-2-pico/resol
 const MINI_REPO: &str = "https://huggingface.co/KittenML/kitten-tts-2-mini/resolve/main";
 const KOKORO_REPO: &str = "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/main";
 const LIBRA_REPO: &str = "https://huggingface.co/Ekam/Libra-TTS/resolve/main";
+const MOONSHINE_REPO: &str = "https://huggingface.co/UsefulSensors/moonshine-tiny/resolve/main";
+const WHISTLE_REPO: &str = "https://huggingface.co/Cactus-Compute/whistle/resolve/main";
+const COHERE_REPO: &str = "https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano/resolve/main";
 
 const NANO_FILES: &[FileSpec<'static>] = &[
     FileSpec { remote: "config.json", sha256: None },
@@ -141,9 +144,37 @@ const LIBRA_GPU_FILES: &[FileSpec<'static>] = &[
     },
 ];
 
+const MOONSHINE_FILES: &[FileSpec<'static>] = &[
+    FileSpec { remote: "config.json", sha256: None },
+    FileSpec { remote: "tokenizer.json", sha256: None },
+    FileSpec {
+        remote: "model.safetensors",
+        sha256: Some("867cd2215804859c55aa972d740bd5002be149b4e7526328c895d2408848c736"),
+    },
+];
+
+const WHISTLE_FILES: &[FileSpec<'static>] = &[FileSpec {
+    remote: "whistle.cact",
+    sha256: Some("b6e02f048568ac5d01a2042556c658061e699acbc0aa2a1439f52f3d461dffeb"),
+}];
+
+const COHERE_FILES: &[FileSpec<'static>] = &[
+    FileSpec { remote: "config.json", sha256: None },
+    FileSpec { remote: "processor_config.json", sha256: None },
+    FileSpec { remote: "tokenizer.json", sha256: None },
+    FileSpec { remote: "alignment_tokenizer/tokenizer.json", sha256: None },
+    FileSpec {
+        remote: "model.safetensors",
+        sha256: Some("4b59b6cec716eb988ac7e2e519293d42c5ddd6c615f58914849508f6d2bedc14"),
+    },
+];
+
 pub fn model_folder_name(family: &str) -> String {
     match family {
         "kokoro" => "kokoro".to_string(),
+        "moonshine" => "moonshine-tiny".to_string(),
+        "whistle" => "whistle".to_string(),
+        "cohere" | "cohere-bf16" => "cohere-transcribe-2.0-nano".to_string(),
         "libra" | "libra-gpu" | "libra-gpu-bf16" | "libra-metal" | "libra-metal-bf16" => {
             "libra".to_string()
         }
@@ -323,10 +354,31 @@ pub fn ensure_model_downloaded(family: &str, out_dir: &Path, quiet: bool) -> Res
             "Libra-TTS (0.3B 16-lang GPU safetensors ~1.0 GB, Apache 2.0)",
             LIBRA_GPU_FILES,
         ),
-        other => bail!("Unknown model '{other}' (expected 'pico', 'nano', 'mini', 'kokoro', 'libra', or 'libra-gpu')"),
+        "moonshine" => (
+            MOONSHINE_REPO,
+            "Moonshine Tiny STT (27M EN safetensors ~108 MB, MIT)",
+            MOONSHINE_FILES,
+        ),
+        "whistle" => (
+            WHISTLE_REPO,
+            "Cactus Whistle STT (16.9 MB 7-lang .cact, Apache 2.0)",
+            WHISTLE_FILES,
+        ),
+        "cohere" | "cohere-bf16" => (
+            COHERE_REPO,
+            "Cohere Transcribe 2.0 Nano STT (450M 14-lang, Apache 2.0)",
+            COHERE_FILES,
+        ),
+        other => bail!("Unknown model '{other}' (expected 'pico', 'nano', 'mini', 'kokoro', 'libra', 'libra-gpu', 'whistle', 'cohere', or 'moonshine')"),
     };
     let base_url = match family {
         "kokoro" => std::env::var("TINY_VOICEBOX_KOKORO_HF_BASE_URL")
+            .unwrap_or_else(|_| default_base.to_string()),
+        "moonshine" => std::env::var("TINY_VOICEBOX_MOONSHINE_HF_BASE_URL")
+            .unwrap_or_else(|_| default_base.to_string()),
+        "whistle" => std::env::var("TINY_VOICEBOX_WHISTLE_HF_BASE_URL")
+            .unwrap_or_else(|_| default_base.to_string()),
+        "cohere" | "cohere-bf16" => std::env::var("TINY_VOICEBOX_COHERE_HF_BASE_URL")
             .unwrap_or_else(|_| default_base.to_string()),
         "libra" | "libra-gpu" | "libra-gpu-bf16" | "libra-metal" | "libra-metal-bf16" => {
             std::env::var("TINY_VOICEBOX_LIBRA_HF_BASE_URL")
@@ -342,8 +394,9 @@ pub fn ensure_model_downloaded(family: &str, out_dir: &Path, quiet: bool) -> Res
     let agent = build_agent();
     let has_libra_q8 =
         matches!(family, "libra-gpu" | "libra-metal") && out_dir.join("model.q8_0.gguf").is_file();
+    let has_cohere_q8 = family == "cohere" && out_dir.join("model.q8_0.gguf").is_file();
     for spec in files {
-        if has_libra_q8 && spec.remote == "model.safetensors" {
+        if (has_libra_q8 || has_cohere_q8) && spec.remote == "model.safetensors" {
             continue;
         }
         download_one(&agent, &base_url, spec, out_dir, quiet)?;
@@ -399,6 +452,24 @@ pub fn is_model_complete(dir: &Path, family: &str) -> bool {
             && dir.join("onnx").join("talker.onnx").is_file()
             && dir.join("onnx").join("predictor.onnx").is_file()
             && dir.join("onnx").join("decoder.onnx").is_file();
+    }
+    if family == "moonshine" {
+        return dir.join("config.json").is_file()
+            && dir.join("tokenizer.json").is_file()
+            && dir.join("model.safetensors").is_file();
+    }
+    if family == "whistle" {
+        return dir.join("whistle.cact").is_file();
+    }
+    if family == "cohere" || family == "cohere-bf16" {
+        let has_weights = if family == "cohere-bf16" {
+            dir.join("model.safetensors").is_file()
+        } else {
+            dir.join("model.q8_0.gguf").is_file() || dir.join("model.safetensors").is_file()
+        };
+        return dir.join("config.json").is_file()
+            && dir.join("tokenizer.json").is_file()
+            && has_weights;
     }
     if family == "kokoro" {
         return dir.join("tokenizer.json").is_file()
